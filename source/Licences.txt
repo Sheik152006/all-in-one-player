@@ -1,0 +1,43 @@
+All-in-One Player uses libmpv (https://mpv.io), which includes FFmpeg (https://ffmpeg.org), libplacebo, libass, dav1d and other libraries.
+This copy of libmpv is the unmodified Windows build "mpv-dev-x86_64-20261210-git-afd386480c" from
+https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210
+SHA-256 of the downloaded archive: 9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5
+It is free software under the GNU General Public License, version 2 or later (some included parts: version 3 or later).
+Licence text: https://www.gnu.org/licenses/gpl-3.0.html   Source code: https://github.com/mpv-player/mpv and the build page above.
+
+
+The YouTube page uses Microsoft Edge WebView2 (Microsoft.Web.WebView2 1.0.4443.33 from https://www.nuget.org/packages/Microsoft.Web.WebView2), unmodified, under this licence:
+
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors 
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Data used while the player is online
+------------------------------------
+Radio stations: Radio Browser (radio-browser.info), public domain.
+Place search for city radio: Open-Meteo geocoding (open-meteo.com), CC BY 4.0,
+based on GeoNames (geonames.org), CC BY 4.0.
