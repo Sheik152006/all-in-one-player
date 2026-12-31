@@ -3,3 +3,5 @@
 *.old
 *.pdb
 samples/
+release/
+backup before fixes/
