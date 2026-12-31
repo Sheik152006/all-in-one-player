@@ -28,20 +28,22 @@ namespace AioPlayer
         // Options with commas or other signs are given with their length, as the engine asks.
         static string Exact(string s) { return "%" + System.Text.Encoding.UTF8.GetByteCount(s) + "%" + s; }
         public static void LiveOptions(Station s, List<string> o)
-        {
+        { if (OnlySound(s)) o.Add("vid=no");
             o.RemoveAll(x => x.StartsWith("speed=")); o.Add("speed=1"); o.Add("cache=yes"); o.Add("network-timeout=15"); o.Add("demuxer-max-bytes=24MiB"); o.Add("demuxer-max-back-bytes=4MiB"); if (s.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase)) o.Add("stream-lavf-o=" + Exact("reconnect=1,reconnect_streamed=1,reconnect_delay_max=4"));
             if (!string.IsNullOrEmpty(s.Agent)) o.Add("user-agent=" + Exact(s.Agent)); if (!string.IsNullOrEmpty(s.Referer)) o.Add("referrer=" + Exact(s.Referer));
         }
         // A dropped stream is opened again twice before the player gives up.
-        bool Retry() { if (tries >= 2) return false; tries++; int n = tries; Later(1200 * n, loadId, () => { if (LiveNow == null) return; LastError = ""; joined = true; stay = true; try { PlayAt(Index, true); } finally { joined = false; stay = false; } joined = false; Reopen(); }); return true; }
+        DateTime triedAt; bool Retry() { if ((DateTime.UtcNow - triedAt).TotalMinutes > 3) tries = 0; if (tries >= 2) return false; triedAt = DateTime.UtcNow; tries++; int n = tries; Later(1200 * n, loadId, () => { if (LiveNow == null) return; LastError = ""; joined = true; stay = true; try { PlayAt(Index, true); } finally { joined = false; stay = false; } joined = false; Reopen(); }); return true; }
         void Reopen()
         {
-            bool rec = RecFile != null; if (rec) RecStop(false); LiveFrom = LiveTo = 0; var o = new List<string> { "start=none", "vid=auto", "aid=auto" }; LiveOptions(LiveNow, o); if (LiveNow.Tv && !LiveNow.Past && S.TvRewind) o.Add("cache-on-disk=yes"); if (rec) ToggleRecord(); Engine.Cmd("loadfile", PathNow, "replace", "-1", string.Join(",", o)); Engine.Set("pause", false);
+            bool rec = RecFile != null; if (rec) RecStop(false); LiveFrom = LiveTo = 0; var o = new List<string> { "start=none", "vid=auto", "aid=auto" }; LiveOptions(LiveNow, o); if (LiveNow.Tv && !LiveNow.Past && Rewind) o.Add("cache-on-disk=yes"); if (rec) ToggleRecord(); Engine.Cmd("loadfile", PathNow, "replace", "-1", string.Join(",", o)); Engine.Set("pause", false);
         }
+        // A station of the radio directory is heard only; some send a still picture along.
+        static bool OnlySound(Station s) { return !s.Tv && !string.IsNullOrEmpty(s.Id); }
         // Only the stream itself tells whether it has a picture.
         void LiveKind()
         {
-            if (LiveNow == null || Tracks.Count == 0) return; var k = OfType("video").Count > 0 ? Kind.Video : Kind.Audio; if (k == Kind) return; bool shown = View == "player"; Kind = List[Index].Kind = k; if (k == Kind.Audio) { F<System.Windows.Controls.Image>("Cover").Source = null; F<TextBlock>("CoverGlyph").Visibility = Visibility.Visible; AudioLabels(); SongStarted(PathNow); } else if (!shown) ShowView("player"); StageColour(); Layout(); if (Pip) PipShape();
+            if (LiveNow == null || Tracks.Count == 0 || OnlySound(LiveNow)) return; var k = OfType("video").Count > 0 ? Kind.Video : Kind.Audio; if (k == Kind) return; bool shown = View == "player"; Kind = List[Index].Kind = k; if (k == Kind.Audio) { F<System.Windows.Controls.Image>("Cover").Source = null; F<TextBlock>("CoverGlyph").Visibility = Visibility.Visible; AudioLabels(); SongStarted(PathNow); } else if (!shown) ShowView("player"); StageColour(); Layout(); if (Pip) PipShape();
         }
         void DjQuiet() { if (Dj == null) return; if (Dj.Auto) StopAuto(); Dj.A.Playing = Dj.B.Playing = Dj.Box.On = false; }
 
@@ -66,7 +68,7 @@ namespace AioPlayer
             var a = SystemParameters.WorkArea; double shape = Kind == Kind.Audio ? 1 : pipShape; if (Kind == Kind.Audio) w = Math.Min(w, 420); w = Math.Max(170, Math.Min(a.Width * 0.7, w)); double h = w / shape; if (h > a.Height * 0.8) { h = a.Height * 0.8; w = h * shape; } double right = Win.Left + Win.Width, bottom = Win.Top + Win.Height; Win.Width = Math.Round(w); Win.Height = Math.Round(h);
             if (place) { var p = S.PipAt; double vx = SystemParameters.VirtualScreenLeft, vy = SystemParameters.VirtualScreenTop; if (p != null && p.Length == 2 && p[0] >= vx && p[1] >= vy && p[0] + w <= vx + SystemParameters.VirtualScreenWidth + 4 && p[1] + h <= vy + SystemParameters.VirtualScreenHeight + 4) { Win.Left = p[0]; Win.Top = p[1]; } else { Win.Left = a.Right - Win.Width - 20; Win.Top = a.Bottom - Win.Height - 20; } } else { Win.Left = right - Win.Width; Win.Top = bottom - Win.Height; } PipAudio(); PlacePip();
         }
-        void PipShape() { if (!Pip || Kind != Kind.Video) { if (Pip) PipSize(S.PipWidth, false); return; } var e = Engine; Task.Run(() => { double v, r; double.TryParse(e.Get("video-out-params/aspect"), NumberStyles.Any, CultureInfo.InvariantCulture, out v); double.TryParse(e.Get("video-out-params/rotate"), NumberStyles.Any, CultureInfo.InvariantCulture, out r); return v > 0 && r % 180 == 90 ? 1 / v : v; }).ContinueWith(t => Ui(() => { if (!Pip || t.Result <= 0.1 || Math.Abs(t.Result - pipShape) < 0.005) return; pipShape = t.Result; PipSize(S.PipWidth, false); })); }
+        void PipShape() { if (!Pip || Kind != Kind.Video) { if (Pip) PipSize(S.PipWidth, false); return; } var e = Engine; Task.Run(() => { double v, r; double.TryParse(e.Get("video-out-params/aspect"), NumberStyles.Any, CultureInfo.InvariantCulture, out v); double.TryParse(e.Get("video-out-params/rotate"), NumberStyles.Any, CultureInfo.InvariantCulture, out r); return v > 0 && r % 180 == 90 ? 1 / v : v; }).ContinueWith(t => Ui(() => { if (!Pip || t.IsFaulted || t.Result <= 0.1 || Math.Abs(t.Result - pipShape) < 0.005) return; pipShape = t.Result; PipSize(S.PipWidth, false); })); }
         void BuildPipBar()
         {
             Func<string, string, Action, Button> b = (g, n, a) => { var x = new Button { Content = g, Style = (Style)Application.Current.Resources["Icon"], ToolTip = n, Foreground = Brushes.White, Focusable = false }; AutomationProperties.SetName(x, n); x.Click += (s, e) => a(); return x; };

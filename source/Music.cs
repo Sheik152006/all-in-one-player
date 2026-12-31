@@ -95,6 +95,7 @@ namespace AioPlayer
             }
             if (!stop) Tell();
         }
+        List<string> unreadable = new List<string>();
         void Walk(string dir, List<FileInfo> into, int deep)
         {
             if (stop || deep > 24) return;
@@ -106,17 +107,17 @@ namespace AioPlayer
                     var f = x as FileInfo; if (f != null) { if (Media.Audio.Contains(f.Extension)) into.Add(f); } else if ((x.Attributes & FileAttributes.ReparsePoint) == 0) Walk(x.FullName, into, deep + 1);
                 }
             }
-            catch { }   // a folder this user may not read
+            catch { unreadable.Add(dir); }   // a folder this user may not read, or a drive that went away
         }
         static bool Under(string p, string dir) { return p.StartsWith(dir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase); }
         void Look(List<string> folders)
         {
-            Load(); var found = new List<FileInfo>(); foreach (var d in folders) if (Directory.Exists(d)) Walk(d, found, 0); if (stop) return;
+            Load(); unreadable = new List<string>(); var found = new List<FileInfo>(); foreach (var d in folders) if (Directory.Exists(d)) Walk(d, found, 0); if (stop) return;
             var have = new HashSet<string>(found.Select(f => f.FullName), StringComparer.OrdinalIgnoreCase); var work = new List<FileInfo>(); bool changed = false;
             lock (gate)
             {
                 // Songs of a folder that is not there now, such as an unplugged drive, are kept.
-                foreach (var p in by.Keys.Where(p => !have.Contains(p)).ToList()) { var root = folders.FirstOrDefault(d => Under(p, d)); if (root == null || Directory.Exists(root)) { by.Remove(p); changed = true; } }
+                foreach (var p in by.Keys.Where(p => !have.Contains(p)).ToList()) { if (unreadable.Any(d => Under(p, d))) continue; var root = folders.FirstOrDefault(d => Under(p, d)); if (root == null || Directory.Exists(root)) { by.Remove(p); changed = true; } }
                 foreach (var f in found) { Song s; if (!by.TryGetValue(f.FullName, out s) || s.Size != f.Length || s.Changed != f.LastWriteTimeUtc.Ticks) work.Add(f); }
             }
             Done = 0; Total = work.Count; if (changed) Tell(); if (work.Count == 0) { if (changed) Save(); return; }
@@ -128,7 +129,7 @@ namespace AioPlayer
                     int i; while (!stop && (i = Interlocked.Increment(ref at)) < work.Count)
                     {
                         var f = work[i]; if (m == null) m = Reader(); Song s; try { s = Read(m, f); } catch (Exception ex) { store.Log("Music " + f.Extension + ": " + ex.Message); continue; } bool tell = false;
-                        lock (gate) { Song old; if (by.TryGetValue(f.FullName, out old)) { s.Loved = old.Loved; s.Plays = old.Plays; s.Added = old.Added; s.Now = old.Now; s.Bpm = old.Bpm; s.Key = old.Key; s.Energy = old.Energy; } by[f.FullName] = s; Done++; if ((DateTime.UtcNow - told).TotalSeconds > 1.5) { told = DateTime.UtcNow; tell = true; } } if (tell) Tell();
+                        lock (gate) { Song old; if (by.TryGetValue(f.FullName, out old)) { s.Loved = old.Loved; s.Plays = old.Plays; s.Added = old.Added; s.Now = old.Now; s.Bpm = old.Bpm; s.Key = old.Key; s.Energy = old.Energy; } by[f.FullName] = s; Done++; if ((DateTime.UtcNow - told).TotalSeconds > (by.Count > 2000 ? 5 : 1.5)) { told = DateTime.UtcNow; tell = true; } } if (tell) Tell();
                     }
                 }
                 catch (Exception ex) { store.Log("Music: " + ex); }
@@ -163,7 +164,7 @@ namespace AioPlayer
         // ---------- playlists: ordinary .m3u8 files ----------
         public static string Clean(string n) { foreach (var c in System.IO.Path.GetInvalidFileNameChars()) n = n.Replace(c, ' '); n = n.Trim(' ', '.'); return n.Length > 80 ? n.Substring(0, 80).Trim() : n; }
         string ListFile(string n) { return System.IO.Path.Combine(lists, n + ".m3u8"); }
-        public List<string> Lists() { try { if (!Directory.Exists(lists)) return new List<string>(); var l = Directory.GetFiles(lists, "*.m3u8").Select(System.IO.Path.GetFileNameWithoutExtension).ToList(); l.Sort(Media.Natural); return l; } catch { return new List<string>(); } }
+        public List<string> Lists() { try { if (!Directory.Exists(lists)) return new List<string>(); var l = Directory.GetFiles(lists, "*.m3u8").Select(System.IO.Path.GetFileNameWithoutExtension).ToList(); return l.OrderBy(x => x, Comparer<string>.Create(Media.Natural)).ToList(); } catch { return new List<string>(); } }
         public List<string> InList(string n) { try { return File.ReadAllLines(ListFile(n)).Where(x => x.Trim() != "" && x[0] != '#').ToList(); } catch { return new List<string>(); } }
         public void SaveList(string n, IEnumerable<string> paths) { Directory.CreateDirectory(lists); var t = ListFile(n) + ".tmp"; File.WriteAllLines(t, new[] { "#EXTM3U" }.Concat(paths), new UTF8Encoding(false)); if (File.Exists(ListFile(n))) File.Replace(t, ListFile(n), null); else File.Move(t, ListFile(n)); }
         public bool HasList(string n) { return File.Exists(ListFile(n)); }
@@ -180,8 +181,8 @@ namespace AioPlayer
             var timed = new List<LyricLine>(); var plain = new List<LyricLine>(); double shift = 0;
             foreach (var raw in (s ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
             {
-                var l = raw.Trim(); var off = Regex.Match(l, @"^\[offset:\s*([+-]?\d+)\s*\]", RegexOptions.IgnoreCase); if (off.Success) { shift = double.Parse(off.Groups[1].Value, CultureInfo.InvariantCulture) / 1000; continue; } if (Regex.IsMatch(l, @"^\[[a-z]+:.*\]$", RegexOptions.IgnoreCase)) continue;
-                var t = Regex.Matches(l, @"\[(\d+):(\d+(?:[.:]\d+)?)\]"); var words = Regex.Replace(Regex.Replace(l, @"\[\d+:\d+(?:[.:]\d+)?\]", ""), @"<\d+:\d+(?:\.\d+)?>", "").Trim();
+                var l = raw.Trim(); var off = Regex.Match(l, @"^\[offset:\s*([+-]?[0-9]{1,9})\s*\]", RegexOptions.IgnoreCase); if (off.Success) { shift = double.Parse(off.Groups[1].Value, CultureInfo.InvariantCulture) / 1000; continue; } if (Regex.IsMatch(l, @"^\[[a-z]+:.*\]$", RegexOptions.IgnoreCase)) continue;
+                var t = Regex.Matches(l, @"\[([0-9]{1,5}):([0-9]{1,9}(?:[.:][0-9]{1,9})?)\]"); var words = Regex.Replace(Regex.Replace(l, @"\[\d+:\d+(?:[.:]\d+)?\]", ""), @"<\d+:\d+(?:\.\d+)?>", "").Trim();
                 foreach (Match m in t) timed.Add(new LyricLine { At = Math.Max(0, int.Parse(m.Groups[1].Value) * 60 + double.Parse(m.Groups[2].Value.Replace(':', '.'), CultureInfo.InvariantCulture) - shift), Text = words }); if (t.Count == 0) plain.Add(new LyricLine { At = -1, Text = words });
             }
             if (timed.Count > 0) return timed.OrderBy(x => x.At).ToList(); while (plain.Count > 0 && plain[0].Text == "") plain.RemoveAt(0); while (plain.Count > 0 && plain[plain.Count - 1].Text == "") plain.RemoveAt(plain.Count - 1); return plain;
@@ -220,7 +221,7 @@ namespace AioPlayer
             var g = F<ListBox>("Groups"); g.MouseLeftButtonUp += (s, e) => { if (ItemsControl.ContainerFromElement(g, e.OriginalSource as DependencyObject) != null) OpenGroup(); }; g.KeyDown += (s, e) => { if (e.Key == Key.Enter) { OpenGroup(); e.Handled = true; } };
             AutomationProperties.SetName(q, "Search your music"); AutomationProperties.SetName(sort, "Sort songs by"); AutomationProperties.SetName(l, "Songs"); AutomationProperties.SetName(g, "Albums, artists or genres");
         }
-        List<Song> Chosen() { return F<ListBox>("Songs").SelectedItems.Cast<Song>().OrderBy(x => shownSongs.IndexOf(x)).ToList(); }
+        List<Song> Chosen() { var l = F<ListBox>("Songs").SelectedItems; if (l.Count < 2) return l.Cast<Song>().ToList(); var at = new Dictionary<Song, int>(); for (int i = shownSongs.Count - 1; i >= 0; i--) at[shownSongs[i]] = i; return l.Cast<Song>().OrderBy(x => { int i; return at.TryGetValue(x, out i) ? i : -1; }).ToList(); }
 
         // ---------- the page ----------
         bool musicOpen;

@@ -103,7 +103,8 @@ namespace AioPlayer
         }
         public static Guide Read(string f)
         {
-            using (var r = new BinaryReader(new BufferedStream(File.OpenRead(f), 1 << 16))) { if (r.ReadInt32() != 0x31475641) return null; var g = new Guide { Zone = r.ReadInt32() }; int n = r.ReadInt32(); for (int i = 0; i < n; i++) { var k = r.ReadString(); g.Names[k] = r.ReadString(); } n = r.ReadInt32(); for (int i = 0; i < n; i++) { var k = r.ReadString(); var l = new Show[r.ReadInt32()]; for (int j = 0; j < l.Length; j++) l[j] = new Show { From = r.ReadInt32(), To = r.ReadInt32(), Title = r.ReadString(), More = r.ReadString() }; g.By[k] = l; g.Count += l.Length; } return g; }
+            long most = new FileInfo(f).Length;   // a damaged file must not ask for more than it can hold
+            using (var r = new BinaryReader(new BufferedStream(File.OpenRead(f), 1 << 16))) { if (r.ReadInt32() != 0x31475641) return null; var g = new Guide { Zone = r.ReadInt32() }; int n = r.ReadInt32(); for (int i = 0; i < n; i++) { var k = r.ReadString(); g.Names[k] = r.ReadString(); } n = r.ReadInt32(); for (int i = 0; i < n; i++) { var k = r.ReadString(); int many = r.ReadInt32(); if (many < 0 || many > most / 10) throw new InvalidDataException("The saved guide is damaged"); var l = new Show[many]; for (int j = 0; j < l.Length; j++) l[j] = new Show { From = r.ReadInt32(), To = r.ReadInt32(), Title = r.ReadString(), More = r.ReadString() }; g.By[k] = l; g.Count += l.Length; } return g; }
         }
         public void Move(double hours) { int d = (int)(hours * 3600); if (d != 0) foreach (var l in By.Values) foreach (var s in l) { s.From += d; s.To += d; } }
         public static Stream Open(string from)
@@ -115,7 +116,7 @@ namespace AioPlayer
     // Links to programmes that are over, in the forms that playlists use.
     public static class CatchUp
     {
-        public static bool Has(Station s, Show p) { return s != null && p != null && s.Tv && s.Catch != null && p.From < Show.Now && p.From > Show.Now - Math.Max(1, s.CatchDays) * 86400; }
+        public static bool Has(Station s, Show p) { return s != null && p != null && s.Tv && s.Catch != null && p.From < Show.Now && p.From > Show.Now - Math.Max(1, Math.Min(400, s.CatchDays)) * 86400; }
         public static string Fill(string t, int from, int to, int now, int zone)
         {
             var u = Show.Utc(from).AddMinutes(zone); var e = Show.Utc(to).AddMinutes(zone); return Regex.Replace(t, @"\$?\{([a-zA-Z-]+)(?::([^}]*))?\}", m =>
@@ -155,13 +156,20 @@ namespace AioPlayer
         }
         static ImageSource Load(string url)
         {
-            string f = null; if (Dir != null) using (var h = SHA1.Create()) f = Path.Combine(Dir, BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(url))).Replace("-", "") + ".png"); byte[] d; if (f != null && File.Exists(f)) d = File.ReadAllBytes(f); else
+            string f = null; if (Dir != null) using (var h = SHA1.Create()) f = Path.Combine(Dir, BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(url))).Replace("-", "") + ".png"); byte[] d; if (f != null && File.Exists(f)) { try { return Decode(File.ReadAllBytes(f)); } catch { try { File.Delete(f); } catch { } } }
             {
                 d = Web.Bytes(url, 3 << 20, 8000); var big = Decode(d); var s = Math.Min(1.0, Math.Min(96.0 / big.PixelWidth, 60.0 / big.PixelHeight)); var e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(s < 1 ? new TransformedBitmap(big, new ScaleTransform(s, s)) : (BitmapSource)big)); using (var m = new MemoryStream()) { e.Save(m); d = m.ToArray(); } if (f != null) try { Directory.CreateDirectory(Dir); File.WriteAllBytes(f, d); } catch { }
             }
             return Decode(d);
         }
-        static BitmapImage Decode(byte[] d) { var b = new BitmapImage(); b.BeginInit(); b.CacheOption = BitmapCacheOption.OnLoad; b.CreateOptions = BitmapCreateOptions.IgnoreColorProfile; b.StreamSource = new MemoryStream(d); b.EndInit(); b.Freeze(); return b; }
+        // Many channels leave many small files; the oldest go when there are more than 6000 or 60 MB.
+        public static void Trim() { try { if (Dir == null || !Directory.Exists(Dir)) return; var l = new DirectoryInfo(Dir).GetFiles().OrderByDescending(x => x.LastWriteTimeUtc).ToList(); long sum = 0; for (int i = 0; i < l.Count; i++) { sum += l[i].Length; if (i >= 6000 || sum > 60L << 20) try { l[i].Delete(); } catch { } } } catch { } }
+        static BitmapImage Decode(byte[] d)
+        {
+            // A small download can hold a huge picture, so its size is read first and it is decoded no larger than needed.
+            var head = BitmapDecoder.Create(new MemoryStream(d), BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.None).Frames[0]; int w = head.PixelWidth, h = head.PixelHeight;
+            var b = new BitmapImage(); b.BeginInit(); if (Math.Max(w, h) > 400) { if (w >= h) b.DecodePixelWidth = 400; else b.DecodePixelHeight = 400; } b.CacheOption = BitmapCacheOption.OnLoad; b.CreateOptions = BitmapCreateOptions.IgnoreColorProfile; b.StreamSource = new MemoryStream(d); b.EndInit(); b.Freeze(); return b;
+        }
     }
 
     public class Plan { public string Name, Url, Agent, Referer, Title; public int From, To; public bool Record, Told; }

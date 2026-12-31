@@ -67,15 +67,20 @@ namespace AioPlayer
                 }
                 catch { }
             app = app ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            app.DispatcherUnhandledException += (s, e) => { store.Log("Error: " + e.Exception); e.Handled = true; if (Shell.Current != null) Shell.Current.Say("Something went wrong: " + e.Exception.Message); };
+            // An error in one action is written down and shown, and the player goes on. The same error many times a second is shown only now and then.
+            var shownAt = DateTime.MinValue; app.DispatcherUnhandledException += (s, e) => { e.Handled = true; try { store.Log("Error: " + e.Exception); if (e.Exception is OutOfMemoryException) GC.Collect(); if (Shell.Current != null && (DateTime.UtcNow - shownAt).TotalSeconds > 5) { shownAt = DateTime.UtcNow; Shell.Current.Say("Something went wrong: " + e.Exception.Message); } } catch { } };
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => store.Log("Stopped by an error: " + e.ExceptionObject); TaskScheduler.UnobservedTaskException += (s, e) => e.SetObserved();
             Shell shell;
-            Mark("settings read"); try { shell = new Shell(store); Mark("window built"); shell.Win.ContentRendered += (s, e) => Mark("window drawn"); }
+            Mark("settings read"); try
+            {
+                shell = new Shell(store); Mark("window built"); shell.Win.ContentRendered += (s, e) => Mark("window drawn");
+                shell.Win.Closed += (s, e) => app.Shutdown(); shell.Win.Show(); Mark("window shown"); shell.Started(files); Mark("engine started");
+            }
             catch (Exception ex)
             {
                 store.Log("Start failed: " + ex);
                 MessageBox.Show("All-in-One Player could not start.\n\n" + (ex is DllNotFoundException ? "Its engine file, libmpv-2.dll, is missing or was blocked by Windows." : ex.Message), Installer.AppName, MessageBoxButton.OK, MessageBoxImage.Error); return 1;
             }
-            shell.Win.Closed += (s, e) => app.Shutdown(); shell.Win.Show(); Mark("window shown"); shell.Started(files); Mark("engine started");
             if (first) new Thread(() => Listen(pipe, shell)) { IsBackground = true }.Start();
             int code = app.Run(); GC.KeepAlive(one); return code;
         }
@@ -146,8 +151,8 @@ namespace AioPlayer
         public void Started(IList<string> files)
         {
             StartEngine(); tick.Start(); PlansAwake();
-            if (files.Count > 0) Open(files); else { ShowView("library"); GoFolder(StartFolder()); }
-            Task.Delay(15000).ContinueWith(_ => Thumbs.Trim());
+            if (files.Count > 0) try { Open(files); } catch (Exception ex) { Store.Log("Opening at start: " + ex); Say("That could not be opened: " + ex.Message); } else { ShowView("library"); GoFolder(StartFolder()); }
+            Task.Delay(15000).ContinueWith(_ => { Thumbs.Trim(); Logos.Trim(); });
         }
 
         void StartEngine()
@@ -160,11 +165,13 @@ namespace AioPlayer
             Engine = new Mpv(o); Speed = chosen = S.Speed;
             foreach (var p in new[] { "time-pos", "duration", "speed", "volume" }) Engine.Observe(p, 5);
             foreach (var p in new[] { "pause", "mute", "eof-reached" }) Engine.Observe(p, 3);
-            Engine.Observe("track-list", 6); Engine.Observe("chapter-list", 6); Engine.Observe("hwdec-current", 1); Engine.Observe("media-title", 1); Engine.Observe("metadata", 6);
+            Engine.Observe("track-list", 6); Engine.Observe("chapter-list", 6); Engine.Observe("hwdec-current", 1); Engine.Observe("width", 5); Engine.Observe("container-fps", 5); Engine.Observe("osd-width", 5); Engine.Observe("media-title", 1); Engine.Observe("metadata", 6);
             Engine.Changed += (n, v) => { if (n == "time-pos") { if (v != null) PosBox = v; } else Ui(() => PropertyChanged(n, v)); };
             Engine.Got += (id, reason, err) => Ui(() => EngineEvent(id, reason, err)); BindKeys(); Engine.StartLoop();
         }
 
+        // Large videos: which filters are worth their time. Shrinking to half the size in one step already averages every four points.
+        double wide, across, rate; void Fit() { bool l = wide > 2100, q = rate > 45 || across > 0 && wide > across * 1.9 && wide < across * 2.05; if (l == Settings.Large && q == Settings.Quick) return; Settings.Large = l; Settings.Quick = q; Push(); }
         // Sends only settings that differ from what the engine already has.
         public void Push()
         {
@@ -180,8 +187,11 @@ namespace AioPlayer
 
         void Shut()
         {
-            if (closing) return; closing = true; TvClose(); tick.Stop(); slide.Stop(); KeepAwake(false); if (Pip) SetPip(false); if (Full) SetFull(false); SavePosition(); RememberWindow(); Store.SaveSettings(); Store.SaveHistory();
-            Task.Run(() => { Thumbs.Close(); Photos.Close(); Look.Close(); }); Host.Visibility = Visibility.Hidden; foreach (var tb in tubes.Values) tb.Dispose(); if (Noise != null) Noise.Stop(); if (Dj != null) { WriteMarks(); Dj.Dispose(); } Music.Close(); var e = Engine; Engine = null; if (e == null) return;
+            if (closing) return; closing = true;
+            // Each step on its own, so that one that fails cannot keep the settings from being saved or the engine from being closed.
+            Action<Action> step = a => { try { a(); } catch (Exception ex) { Store.Log("Closing: " + ex); } };
+            step(() => { tick.Stop(); slide.Stop(); saver.Stop(); KeepAwake(false); }); step(TvClose); step(() => { if (Pip) SetPip(false); }); step(() => { if (Full) SetFull(false); }); step(SavePosition); step(RememberWindow); step(Store.SaveSettings); step(Store.SaveHistory); step(WriteRadio);
+            Task.Run(() => { Thumbs.Close(); Photos.Close(); Look.Close(); }); step(() => Host.Visibility = Visibility.Hidden); foreach (var tb in tubes.Values.ToList()) step(tb.Dispose); step(() => { if (Noise != null) Noise.Stop(); }); step(() => { if (Dj != null) { WriteMarks(); Dj.Dispose(); } }); step(Music.Close); var e = Engine; Engine = null; if (e == null) return;
             // The engine's video window belongs to this window, so messages must keep flowing while it closes.
             var frame = new DispatcherFrame(); var t = new Thread(() => { try { e.Dispose(); } catch { } frame.Continue = false; }) { IsBackground = true }; t.Start();
             var limit = Timer(4000, () => frame.Continue = false); limit.Start(); Dispatcher.PushFrame(frame); limit.Stop();
@@ -235,10 +245,11 @@ namespace AioPlayer
                 case "duration": Dur = v == null ? 0 : (double)v; if (v != null) VideoLength(); break;
                 case "chapter-list": Chapters(v); break;
                 case "speed": if (v != null) { Speed = (double)v; F<Button>("BtnSpeed").Content = Speed.ToString("0.##") + "x"; } break;
-                case "volume": if (v != null) { S.Volume = (double)v; settingSeek = true; F<Slider>("Vol").Value = S.Volume; settingSeek = false; VolLabel(); } break;
+                case "volume": if (v != null) { S.Volume = (double)v; settingSeek = true; try { F<Slider>("Vol").Value = S.Volume; } finally { settingSeek = false; } VolLabel(); } break;
                 case "mute": if (v != null) { S.Muted = (bool)v; VolLabel(); } break;
                 case "pause": Paused = v != null && (bool)v; if (!Paused && Kind != Kind.Photo && M) { SitesQuiet(); DjQuiet(); } PlayGlyph(); TaskbarShow(); PipLabels(); break;
                 case "eof-reached": if (v != null && (bool)v && (Kind == Kind.Video || Kind == Kind.Audio)) MediaEnded(); break;
+                case "width": case "osd-width": case "container-fps": if (v is double) { if (n == "width") wide = (double)v; else if (n == "osd-width") across = (double)v; else rate = (double)v; Fit(); } break;
                 case "hwdec-current": HwNow = v as string ?? ""; break;
                 case "track-list": Tracks = v == null ? new List<Dictionary<string, object>>() : ((List<object>)v).Cast<Dictionary<string, object>>().ToList(); LiveKind(); break;
                 case "media-title": case "metadata": if (n == "metadata") meta = v as Dictionary<string, object>; if (Kind == Kind.Audio) AudioLabels(); if (n == "metadata") SongTags(); break;
@@ -256,7 +267,7 @@ namespace AioPlayer
         {
             if (closing) return;
             if (id == Mpv.EndFile && reason == 4 && lined >= 0) { int bad = lined; lined = -1; barStep = true; PlayAt(bad, true); return; }   // the song lined up next cannot be played: show why
-            if (id == Mpv.EndFile && reason == 4 && LiveNow != null) { LastError = Mpv.ErrorText(err); if (Retry()) return; Trouble(LiveNow.Tv ? "This channel is not available" : "This station is not available", "It did not answer, or it uses a kind of stream the player does not know. It may be off the air, or closed to other countries."); return; }
+            if (id == Mpv.EndFile && reason == 4 && LiveNow != null) { LastError = Mpv.ErrorText(err); if (NextOnAir() || Retry()) return; Trouble(LiveNow.Tv ? "This channel is not available" : "This station is not available", "It did not answer, or it uses a kind of stream the player does not know. It may be off the air, or closed to other countries."); return; }
             if (id == Mpv.VideoReconfig && Pip) PipShape();
             if (id == Mpv.EndFile && reason == 4 && (Kind == Kind.Video || Kind == Kind.Audio)) { LastError = Mpv.ErrorText(err); Trouble("This file could not be played", "The engine reported: " + LastError + ". The file may be damaged, still copying, or in a format it does not know."); }
             if (id == Mpv.FileLoaded) { TookOver(); if (LiveNow != null) { StationStarted(LiveNow); LiveKind(); } if (Panel == "info") ShowInfo(); if (Panel == "adjust") Later(200, loadId, BuildAdjust); }
@@ -283,7 +294,7 @@ namespace AioPlayer
         public void EditPhoto()
         {
             if (Edit != null || Kind != Kind.Photo || PhotoInfo == null || PhotoInfo.Image == null) return; StopSlides(); if (Full) SetFull(false); Mouse.OverrideCursor = Cursors.Wait;
-            try { bool psd = PathNow != null && PathNow.EndsWith(".psd", StringComparison.OrdinalIgnoreCase); var d = psd ? Doc.Open(PathNow) : Doc.From(PhotoInfo.Image, PathNow); if (Photo.Flip) d.Flip(true); if (Photo.Angle != 0) d.Turn(Photo.Angle); ShowEditor(d, PhotoInfo.Image); if (d.Note != null) Edit.Note(d.Note); } catch (Exception ex) { Store.Log("Editor: " + ex); Say("The photo could not be opened for editing: " + ex.Message); } finally { Mouse.OverrideCursor = null; }
+            try { bool psd = PathNow != null && PathNow.EndsWith(".psd", StringComparison.OrdinalIgnoreCase); var d = psd || PhotoInfo.Reduced ? Doc.Open(PathNow) : Doc.From(PhotoInfo.Image, PathNow); if (Photo.Flip) d.Flip(true); if (Photo.Angle != 0) d.Turn(Photo.Angle); ShowEditor(d, PhotoInfo.Image); if (d.Note != null) Edit.Note(d.Note); } catch (Exception ex) { Store.Log("Editor: " + ex); Say("The photo could not be opened for editing: " + ex.Message); } finally { Mouse.OverrideCursor = null; }
         }
         void ShowEditor(Doc d, BitmapSource original) { Engine.Set("pause", true); var slot = F<Grid>("EditSlot"); slot.Children.Clear(); Edit = new Editor(this, d, original); slot.Children.Add(Edit); slot.Visibility = Visibility.Visible; near.Clear(); }
         // Goes back to the viewer, at the saved copy if there is one.
@@ -294,6 +305,8 @@ namespace AioPlayer
         }
         public void Open(IList<string> paths)
         {
+            // Names that Windows does not allow would stop every question about the file with an error.
+            var good = paths.Where(p => !string.IsNullOrEmpty(p) && (p.IndexOfAny(Path.GetInvalidPathChars()) < 0 || Web.IsStream(p) || Site.Link(p) != null)).ToList(); if (good.Count == 0 && paths.Count > 0) { Say("That file was not found"); return; } paths = good;
             if (Edit != null) { if (paths.Count > 0) Edit.Leave(() => { Edit.Close(); Open(paths); }); return; }
             if (paths.Count == 1 && Site.Link(paths[0]) != null) { OpenTube(Site.Link(paths[0])); return; } if (paths.Count == 1 && Web.IsStream(paths[0])) { OpenStream(paths[0]); return; }
             if (paths.Count == 1 && Media.Lists.Contains(Path.GetExtension(paths[0])) && File.Exists(paths[0]) && Media.ReadList(paths[0]).Count == 0) { AddTv(paths[0]); return; }   // a list of channels
@@ -326,8 +339,8 @@ namespace AioPlayer
         int Step(int dir, bool mediaOnly, bool wrap)
         {
             if (List.Count == 0) return -1; Func<int, bool> ok = i => !mediaOnly || List[i].Kind != Kind.Photo;
-            if (S.Shuffle && dir > 0) { var c = Enumerable.Range(0, List.Count).Where(i => ok(i) && i != Index && !history.Contains(i)).ToList(); if (c.Count == 0 && wrap) { history.Clear(); c = Enumerable.Range(0, List.Count).Where(i => ok(i) && i != Index).ToList(); } return c.Count == 0 ? (wrap ? Index : -1) : c[rnd.Next(c.Count)]; }
-            if (S.Shuffle && dir < 0 && history.Count > 1) { history.RemoveAt(history.Count - 1); int p = history[history.Count - 1]; history.RemoveAt(history.Count - 1); return p; }
+            if (S.Shuffle && dir > 0) { var been = new HashSet<int>(history); var c = Enumerable.Range(0, List.Count).Where(i => ok(i) && i != Index && !been.Contains(i)).ToList(); if (c.Count == 0 && wrap) { history.Clear(); c = Enumerable.Range(0, List.Count).Where(i => ok(i) && i != Index).ToList(); } return c.Count == 0 ? (wrap ? Index : -1) : c[rnd.Next(c.Count)]; }
+            if (S.Shuffle && dir < 0 && history.Count > 1) { history.RemoveAt(history.Count - 1); int p = history[history.Count - 1]; history.RemoveAt(history.Count - 1); if (p < List.Count) return p; }
             for (int n = 1; n <= List.Count; n++) { int i = Index + dir * n; if (i < 0 || i >= List.Count) { if (!wrap) return -1; i = ((i % List.Count) + List.Count) % List.Count; } if (ok(i)) return i; }
             return -1;
         }
@@ -350,7 +363,7 @@ namespace AioPlayer
             if (!animation && S.Resume && h != null && h.Pos > 5 && h.Dur > 0 && h.Pos < h.Dur * 0.95 && (Kind != Kind.Audio || h.Dur >= 1200)) at = h.Pos;   // songs start at the beginning; long recordings go on
             o.Add("start=" + (at > 0 ? Mpv.N(at) : "none"));   // "0" would still seek, which some recordings cannot do
             if (animation) o.Add("loop-file=inf"); o.Add("speed=" + Mpv.N(animation ? 1 : chosen)); o.Add("vid=auto"); o.Add("sid=auto"); o.Add("aid=auto");   // choices such as "Off" belong to one file
-            if (RecFile != null && !joined) RecStop(false); LiveFrom = LiveTo = 0; if (t.Live != null) { LiveOptions(t.Live, o); if (t.Live.Tv && !t.Live.Past && S.TvRewind) o.Add("cache-on-disk=yes"); } if (!joined) { Engine.Cmd("loadfile", t.Path, "replace", "-1", string.Join(",", o)); Engine.Set("pause", false); }
+            if (RecFile != null && !joined) RecStop(false); LiveFrom = LiveTo = 0; if (t.Live != null) { LiveOptions(t.Live, o); if (t.Live.Tv && !t.Live.Past && Rewind) o.Add("cache-on-disk=yes"); } if (!joined) { Engine.Cmd("loadfile", t.Path, "replace", "-1", string.Join(",", o)); Engine.Set("pause", false); }
             if (t.Live == null) Store.History[t.Path] = new Seen { Pos = at, Dur = h == null ? 0 : h.Dur, When = DateTime.UtcNow };
             if (at > 0) { var m = "Resuming at " + Media.Time(at) + ". Press " + KeyText("restart") + " to start over"; Later(500, id, () => Say(m)); }
             if (Kind == Kind.Audio)
@@ -379,7 +392,7 @@ namespace AioPlayer
             job.ContinueWith(j => Ui(() =>
             {
                 if (id != loadId || closing) return;
-                if (j.IsFaulted) { Photo.Show(null, false); LastError = j.Exception.InnerException.Message; Store.Log("Photo " + Path.GetExtension(t.Path) + ": " + LastError); Trouble("This photo could not be opened", LastError); return; }
+                if (j.IsFaulted) { near.Remove(t.Path); Photo.Show(null, false); LastError = j.Exception.InnerException.Message; Store.Log("Photo " + Path.GetExtension(t.Path) + ": " + LastError); Trouble("This photo could not be opened", LastError); return; }
                 PhotoInfo = j.Result; if (PhotoInfo.Image == null) { Kind = Kind.Video; StageColour(); LoadMedia(t, null, id, true); Layout(); return; }   // animated picture
                 Photo.Show(PhotoInfo.Image, S.PhotoStart == "actual"); Program.Mark("photo shown"); Layout(); if (Panel == "info") ShowInfo(); if (Slideshow) { slide.Stop(); slide.Start(); }
                 Neighbours(id); Finished();
@@ -389,7 +402,7 @@ namespace AioPlayer
         {
             var e = Path.GetExtension(p).ToLowerInvariant();
             if ((e == ".gif" || e == ".webp" || e == ".png" || e == ".apng" || e == ".avif") && Animated(p, e)) return new PhotoData();
-            return Photos.Load(p);
+            return Photos.Load(p, false);
         }
         static bool Animated(string p, string e)
         {
@@ -440,11 +453,11 @@ namespace AioPlayer
         int ticks;
         void Tick()
         {
-            SleepTick(); LineUp(); if (++ticks % 5 == 0) TaskbarShow(); if (Win.WindowState == WindowState.Minimized) { if (M && (DateTime.UtcNow - saved).TotalSeconds > 60 && !Paused) { saved = DateTime.UtcNow; SavePosition(); Store.SaveHistory(); } return; }
+            SleepTick(); LineUp(); if (++ticks % 5 == 0) TaskbarShow(); if (ticks % 50 == 0) LiveGuard(); if (Win.WindowState == WindowState.Minimized) { if (M && (DateTime.UtcNow - saved).TotalSeconds > 60 && !Paused) { saved = DateTime.UtcNow; SavePosition(); Store.SaveHistory(); } return; }
             if (Pip) { PipTick(); return; }
             if (Kind == Kind.Video || Kind == Kind.Audio)
             {
-                var s = F<Slider>("Seek"); if (!s.IsMouseCaptured) { settingSeek = true; bool wind = CanWind; if (LiveNow != null && !LiveNow.Past) LiveTick(); if (s.Minimum != (wind ? LiveFrom : 0)) s.Minimum = wind ? LiveFrom : 0; s.Maximum = wind ? Math.Max(LiveFrom + 0.1, Math.Max(LiveTo, Pos)) : Math.Max(0.1, Dur); s.Value = Pos; settingSeek = false; if (LiveNow != null) s.IsEnabled = Dur > 0 || wind; F<TextBlock>("TimeNow").Text = wind && Behind > 12 ? "\u2212" + Media.Time(Behind) : Media.Time(Pos); } F<TextBlock>("TimeAll").Text = LiveNow != null && !(LiveNow.Past && Dur > 0) ? "Live" : Media.Time(Dur); FollowLyrics();
+                var s = F<Slider>("Seek"); if (!s.IsMouseCaptured) { bool wind = CanWind; if (LiveNow != null && !LiveNow.Past) LiveTick(); settingSeek = true; try { if (s.Minimum != (wind ? LiveFrom : 0)) s.Minimum = wind ? LiveFrom : 0; s.Maximum = wind ? Math.Max(LiveFrom + 0.1, Math.Max(LiveTo, Pos)) : Math.Max(0.1, Dur); s.Value = Pos; } finally { settingSeek = false; } if (LiveNow != null) s.IsEnabled = Dur > 0 || wind; F<TextBlock>("TimeNow").Text = wind && Behind > 12 ? "\u2212" + Media.Time(Behind) : Media.Time(Pos); } F<TextBlock>("TimeAll").Text = LiveNow != null && !(LiveNow.Past && Dur > 0) ? "Live" : Media.Time(Dur); FollowLyrics();
                 if ((DateTime.UtcNow - saved).TotalSeconds > 15 && !Paused) { saved = DateTime.UtcNow; SavePosition(); Store.SaveHistory(); }
                 MarkScene();
             }
@@ -541,7 +554,13 @@ namespace AioPlayer
         static string Lang(string c)
         {
             c = c.Trim().ToLowerInvariant(); int d = c.IndexOf('-'); if (d > 0) c = c.Substring(0, d);
-            var ci = System.Globalization.CultureInfo.GetCultures(System.Globalization.CultureTypes.NeutralCultures).FirstOrDefault(x => x.ThreeLetterISOLanguageName == c || x.TwoLetterISOLanguageName == c); return ci == null ? c : ci.ThreeLetterISOLanguageName;
+            var ci = Culture(c); return ci == null ? c : ci.ThreeLetterISOLanguageName;
+        }
+        // Windows knows several hundred languages, so what was looked up once is kept.
+        static readonly Dictionary<string, System.Globalization.CultureInfo> cultures = new Dictionary<string, System.Globalization.CultureInfo>(); static System.Globalization.CultureInfo[] allCultures;
+        static System.Globalization.CultureInfo Culture(string c)
+        {
+            lock (cultures) { System.Globalization.CultureInfo r; if (cultures.TryGetValue(c, out r)) return r; if (allCultures == null) allCultures = System.Globalization.CultureInfo.GetCultures(System.Globalization.CultureTypes.NeutralCultures); return cultures[c] = allCultures.FirstOrDefault(x => x.ThreeLetterISOLanguageName == c || x.TwoLetterISOLanguageName == c); }
         }
         static Dictionary<string, object> Preferred(List<Dictionary<string, object>> l, string codes)
         {
@@ -591,7 +610,7 @@ namespace AioPlayer
         static bool Sel(Dictionary<string, object> t) { return t.ContainsKey("selected") && (bool)t["selected"]; }
         public static string TrackName(Dictionary<string, object> t)
         {
-            var p = new List<string>(); object o; if (t.TryGetValue("title", out o)) p.Add((string)o); if (t.TryGetValue("lang", out o)) { var l = (string)o; try { var ci = System.Globalization.CultureInfo.GetCultures(System.Globalization.CultureTypes.NeutralCultures).FirstOrDefault(x => x.ThreeLetterISOLanguageName == l || x.TwoLetterISOLanguageName == l); if (ci != null) l = ci.EnglishName; } catch { } p.Add(l); }
+            var p = new List<string>(); object o; if (t.TryGetValue("title", out o)) p.Add((string)o); if (t.TryGetValue("lang", out o)) { var l = (string)o; try { var ci = Culture(l); if (ci != null) l = ci.EnglishName; } catch { } p.Add(l); }
             if (t.TryGetValue("codec", out o)) p.Add(((string)o).ToUpper()); if (t.TryGetValue("demux-channel-count", out o)) p.Add(o + " ch"); if (t.ContainsKey("external") && (bool)t["external"]) p.Add("external"); return t["id"] + ". " + string.Join(", ", p.ToArray());
         }
         void Cycle(string type)

@@ -67,7 +67,7 @@ namespace AioPlayer
                 if (r < 0) Note("option " + o.Key + "=" + o.Value + ": " + ErrorText(r));
             }
             int e = Native.mpv_initialize(h);
-            if (e < 0) throw new Exception("The playback engine did not start: " + ErrorText(e));
+            if (e < 0) { var x = h; h = IntPtr.Zero; Native.mpv_terminate_destroy(x); throw new Exception("The playback engine did not start: " + ErrorText(e)); }
         }
 
         void Note(string s) { lock (Errors) { Errors.Add(s); if (Errors.Count > 200) Errors.RemoveAt(0); } }
@@ -80,31 +80,37 @@ namespace AioPlayer
 
         void Loop()
         {
-            while (true)
+            var own = h; int bad = 0;
+            while (own != IntPtr.Zero)
             {
-                var ev = (Native.Event)Marshal.PtrToStructure(Native.mpv_wait_event(h, -1), typeof(Native.Event));
+                var ev = (Native.Event)Marshal.PtrToStructure(Native.mpv_wait_event(own, -1), typeof(Native.Event));
                 if (ev.Id == Shutdown) return;
-                if (ev.Id == PropertyChange)
-                {
-                    var p = (Native.Prop)Marshal.PtrToStructure(ev.Data, typeof(Native.Prop));
-                    object v = p.Format == 0 ? null : Read(p.Format, p.Data);
-                    var c = Changed; if (c != null) c(Str(p.Name), v);
-                    continue;
-                }
-                if (ev.Id == CommandReply || ev.Id == SetReply)
-                {
-                    string what; lock (pending) { pending.TryGetValue(ev.User, out what); pending.Remove(ev.User); }
-                    if (ev.Error < 0) Note(what + ": " + ErrorText(ev.Error));
-                    continue;
-                }
-                if (ev.Id == 16)
-                {
-                    int n = Marshal.ReadInt32(ev.Data); var p = Marshal.ReadIntPtr(ev.Data, 8); var a = new string[n]; for (int i = 0; i < n; i++) a[i] = Str(Marshal.ReadIntPtr(p, i * 8)); var ms = Message; if (ms != null) ms(a); continue;
-                }
-                int reason = 0, err = 0;
-                if (ev.Id == EndFile) { reason = Marshal.ReadInt32(ev.Data, 0); err = Marshal.ReadInt32(ev.Data, 4); }
-                var g = Got; if (g != null) g(ev.Id, reason, err);
+                // An error that leaves this thread would end the whole program, so it is only noted.
+                try { Handle(ev); } catch (Exception ex) { if (bad++ < 20) Note("event " + ev.Id + ": " + ex.Message); }
             }
+        }
+        void Handle(Native.Event ev)
+        {
+            if (ev.Id == PropertyChange)
+            {
+                var p = (Native.Prop)Marshal.PtrToStructure(ev.Data, typeof(Native.Prop));
+                object v = p.Format == 0 ? null : Read(p.Format, p.Data);
+                var c = Changed; if (c != null) c(Str(p.Name), v);
+                return;
+            }
+            if (ev.Id == CommandReply || ev.Id == SetReply)
+            {
+                string what; lock (pending) { pending.TryGetValue(ev.User, out what); pending.Remove(ev.User); }
+                if (ev.Error < 0) Note(what + ": " + ErrorText(ev.Error));
+                return;
+            }
+            if (ev.Id == 16)
+            {
+                int n = Marshal.ReadInt32(ev.Data); var p = Marshal.ReadIntPtr(ev.Data, 8); var a = new string[n]; for (int i = 0; i < n; i++) a[i] = Str(Marshal.ReadIntPtr(p, i * 8)); var ms = Message; if (ms != null) ms(a); return;
+            }
+            int reason = 0, err = 0;
+            if (ev.Id == EndFile) { reason = Marshal.ReadInt32(ev.Data, 0); err = Marshal.ReadInt32(ev.Data, 4); }
+            var g = Got; if (g != null) g(ev.Id, reason, err);
         }
 
         static object Read(int fmt, IntPtr data)
@@ -154,53 +160,60 @@ namespace AioPlayer
 
         ulong Track(string what) { lock (pending) { var id = nextId++; pending[id] = what; return id; } }
 
+        // Keeps the engine alive for the length of one call. While it is being closed, calls do nothing.
+        bool Hold(int ms)
+        {
+            if (h == IntPtr.Zero || use.IsReadLockHeld || use.IsWriteLockHeld || !use.TryEnterReadLock(ms)) return false;
+            if (h != IntPtr.Zero) return true; use.ExitReadLock(); return false;
+        }
         // The window's thread must never wait for the engine, so it uses these two.
         public void Cmd(params string[] a)
         {
-            if (h == IntPtr.Zero) return;
-            var p = Args(a); try { Native.mpv_command_async(h, Track(string.Join(" ", a)), p); } finally { Free(p); }
+            if (!Hold(100)) return;
+            try { var p = Args(a); try { Native.mpv_command_async(h, Track(string.Join(" ", a)), p); } finally { Free(p); } } finally { use.ExitReadLock(); }
         }
         public void Set(string name, string value)
         {
-            if (h == IntPtr.Zero) return;
+            if (!Hold(100)) return;
             var b = U(value); var s = Marshal.AllocHGlobal(b.Length); Marshal.Copy(b, 0, s, b.Length);
             try { int r = Native.mpv_set_property_async(h, Track(name + "=" + value), U(name), 1, ref s); if (r < 0) Note(name + ": " + ErrorText(r)); }
-            finally { Marshal.FreeHGlobal(s); }
+            finally { Marshal.FreeHGlobal(s); use.ExitReadLock(); }
         }
         public void Set(string name, bool v) { Set(name, v ? "yes" : "no"); }
         public void Set(string name, double v) { Set(name, N(v)); }
 
         // These wait for the engine: call them from a background thread.
-        public int CmdWait(params string[] a) { var p = Args(a); try { return Native.mpv_command(h, p); } finally { Free(p); } }
+        public int CmdWait(params string[] a) { if (!Hold(2000)) return -1; try { var p = Args(a); try { return Native.mpv_command(h, p); } finally { Free(p); } } finally { use.ExitReadLock(); } }
         public string Get(string name)
         {
-            use.EnterReadLock();
+            if (!Hold(2000)) return null;
             try
             {
-                if (h == IntPtr.Zero) return null;
                 var p = Native.mpv_get_property_string(h, U(name)); if (p == IntPtr.Zero) return null;
                 var s = Str(p); Native.mpv_free(p); return s;
             }
             finally { use.ExitReadLock(); }
         }
-        public void SetWait(string n, string v) { Native.mpv_set_property_string(h, U(n), U(v)); }
-        public void Observe(string name, int format) { Native.mpv_observe_property(h, 0, U(name), format); }
+        public void SetWait(string n, string v) { if (!Hold(2000)) return; try { Native.mpv_set_property_string(h, U(n), U(v)); } finally { use.ExitReadLock(); } }
+        public void Observe(string name, int format) { if (!Hold(2000)) return; try { Native.mpv_observe_property(h, 0, U(name), format); } finally { use.ExitReadLock(); } }
 
         public int Wait(double seconds, out int reason)
         {
+            reason = 0; if (h == IntPtr.Zero) return Shutdown;
             var ev = (Native.Event)Marshal.PtrToStructure(Native.mpv_wait_event(h, seconds), typeof(Native.Event));
             reason = ev.Id == EndFile ? Marshal.ReadInt32(ev.Data, 0) : 0; return ev.Id;
         }
 
         public BitmapSource Frame()
         {
+            if (!Hold(2000)) return null;
             var a = Args(new[] { "screenshot-raw", "video" }); var n = new Native.Node();
             try
             {
                 if (Native.mpv_command_ret(h, a, ref n) < 0) return null;
                 try
                 {
-                    var m = FromNode(n) as Dictionary<string, object>; if (m == null) return null;
+                    var m = FromNode(n) as Dictionary<string, object>; if (m == null || !m.ContainsKey("w") || !m.ContainsKey("h") || !m.ContainsKey("stride") || !m.ContainsKey("data")) return null;
                     int w = (int)(double)m["w"], hh = (int)(double)m["h"], stride = (int)(double)m["stride"];
                     var bytes = (IntPtr)m["data"]; var data = Marshal.ReadIntPtr(bytes);
                     var b = BitmapSource.Create(w, hh, 96, 96, PixelFormats.Bgr32, null, data, stride * hh, stride);
@@ -208,15 +221,17 @@ namespace AioPlayer
                 }
                 finally { Native.mpv_free_node_contents(ref n); }
             }
-            finally { Free(a); }
+            finally { Free(a); use.ExitReadLock(); }
         }
 
         // Order matters: ask the engine to quit, let the event thread see that and finish, then free it.
         public void Dispose()
         {
             if (h == IntPtr.Zero) return;
-            if (loop != null) { Cmd("quit"); loop.Join(5000); }
-            use.EnterWriteLock(); try { var x = h; h = IntPtr.Zero; Native.mpv_terminate_destroy(x); } finally { use.ExitWriteLock(); }
+            bool ended = true; if (loop != null) { Cmd("quit"); ended = loop.Join(5000); }
+            // Something that still uses the engine must not have it freed under it. Windows takes the memory back when the program ends.
+            if (!use.TryEnterWriteLock(3000)) { h = IntPtr.Zero; return; }
+            try { var x = h; h = IntPtr.Zero; if (ended && x != IntPtr.Zero) Native.mpv_terminate_destroy(x); } finally { use.ExitWriteLock(); }
         }
     }
 
@@ -229,7 +244,14 @@ namespace AioPlayer
         {
             lock (gate)
             {
-                if (closed) return null; if (rest == null) rest = new Timer(_ => { if (!Monitor.TryEnter(gate)) return; try { Drop(); } finally { Monitor.Exit(gate); } }); rest.Change(5000, Timeout.Infinite);
+                if (closed) return null; if (rest == null) rest = new Timer(_ => { if (!Monitor.TryEnter(gate)) return; try { Drop(); } catch { } finally { Monitor.Exit(gate); } }); rest.Change(Timeout.Infinite, Timeout.Infinite);
+                try { return Take(path, start); }
+                finally { rest.Change(5000, Timeout.Infinite); }   // counted from the end, so that the engine is always let go, also after a slow file
+            }
+        }
+        BitmapSource Take(string path, string start)
+        {
+            {
                 if (m == null)
                     m = new Mpv(new Dictionary<string, string> {
                         {"config","no"},{"terminal","no"},{"load-scripts","no"},{"ytdl","no"},{"vo","null"},{"ao","null"},{"aid","no"},{"sid","no"},{"sub-auto","no"},

@@ -47,18 +47,21 @@ namespace AioPlayer
     public class Scratch : IDisposable
     {
         readonly string path; System.IO.FileStream f; readonly long max; public long Used; public Scratch(string p) { path = p; try { max = Math.Min(4L << 30, new System.IO.DriveInfo(System.IO.Path.GetPathRoot(p)).AvailableFreeSpace / 4); } catch { max = 1L << 30; } }
-        public long Write(byte[] d) { lock (this) { if (Used + d.Length > max) return -1; if (f == null) f = new System.IO.FileStream(path, System.IO.FileMode.Create, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None, 1 << 16, System.IO.FileOptions.DeleteOnClose); long at = Used; f.Position = at; f.Write(d, 0, d.Length); Used += d.Length; return at; } }
+        bool shut;   // a full disk, or an editor that is closing, only means that this step stays in memory
+        public long Write(byte[] d) { lock (this) { if (shut || Used + d.Length > max) return -1; try { return Put(d); } catch (System.IO.IOException) { return -1; } catch (UnauthorizedAccessException) { return -1; } } }
+        long Put(byte[] d) { { if (f == null) f = new System.IO.FileStream(path, System.IO.FileMode.Create, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None, 1 << 16, System.IO.FileOptions.DeleteOnClose); long at = Used; f.Position = at; f.Write(d, 0, d.Length); Used += d.Length; return at; } }
         public byte[] Read(long at, int n) { lock (this) { var d = new byte[n]; f.Position = at; int g = 0; while (g < n) { int k = f.Read(d, g, n - g); if (k == 0) throw new System.IO.EndOfStreamException(); g += k; } return d; } }
-        public void Dispose() { lock (this) { if (f != null) f.Dispose(); f = null; } }
+        public void Dispose() { lock (this) { shut = true; if (f != null) try { f.Dispose(); } catch (System.IO.IOException) { } f = null; } }
     }
 
     public static class Par
     {
-        // Runs rows in bands on every core.
+        // Runs rows in bands on every core but one, so that the rest of the PC stays quick to answer.
+        static readonly ParallelOptions room = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1) };
         public static void Rows(int y0, int y1, Action<int, int> f)
         {
             int n = y1 - y0; if (n <= 0) return; if (n < 24) { f(y0, y1); return; } int k = Math.Min(n / 8, Environment.ProcessorCount * 3);
-            Parallel.For(0, k, i => f(y0 + (int)((long)n * i / k), y0 + (int)((long)n * (i + 1) / k)));
+            Parallel.For(0, k, room, i => f(y0 + (int)((long)n * i / k), y0 + (int)((long)n * (i + 1) / k)));
         }
     }
     // Large work buffers are used again rather than created for every frame.
@@ -245,7 +248,7 @@ namespace AioPlayer
         public static byte[] Bytes(State d, int l, Int32Rect r, bool marks = false, Func<Layer, bool> only = null)
         {
             Int32Rect o; var c = Compose(d, l, r, out o, only); var b = new byte[(long)r.Width * r.Height * 4]; int w = r.Width;
-            Par.Rows(0, r.Height, (y0, y1) => { fixed (float* s0 = c) fixed (byte* d0 = b) for (int y = y0; y < y1; y++) { float* s = s0 + ((long)(y + r.Y - o.Y) * o.Width + r.X - o.X) * 4; byte* q = d0 + (long)y * w * 4; for (int x = 0; x < w; x++, s += 4, q += 4) { q[2] = B8(s[0]); q[1] = B8(s[1]); q[0] = B8(s[2]); q[3] = B8(s[3]); } } });
+            Par.Rows(0, r.Height, (y0, y1) => { fixed (float* s0 = c) fixed (byte* d0 = b) for (int y = y0; y < y1; y++) { float* s = s0 + ((long)(y + r.Y - o.Y) * o.Width + r.X - o.X) * 4; byte* q = d0 + (long)y * w * 4; for (int x = 0; x < w; x++, s += 4, q += 4) { q[2] = B8(s[0]); q[1] = B8(s[1]); q[0] = B8(s[2]); byte a = q[3] = B8(s[3]); if (a < 255) { if (q[0] > a) q[0] = a; if (q[1] > a) q[1] = a; if (q[2] > a) q[2] = a; } } } });   // rounding must not leave a colour stronger than its alpha
             Pool.Put(c); if (marks && d.Sel != null) Marks(d, l, r, b); return b;
         }
         static byte B8(float v) { return v <= 0 ? (byte)0 : v >= 1 ? (byte)255 : (byte)(v * 255 + 0.5f); }

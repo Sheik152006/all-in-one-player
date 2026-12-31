@@ -56,7 +56,7 @@ namespace AioPlayer
                         else { var r = Rect.Intersect(box(0), new Rect(0, 0, W, H)); if (r.IsEmpty || r.Width < 1 || r.Height < 1) throw new ArgumentException("That part is outside the picture, which is " + W + " x " + H); d.Crop(r, 0); } break;
                     case "straighten": { need(1); double an = N(a[0]); if (Math.Abs(an) > 45) throw new ArgumentException("Straighten works from -45 to 45 degrees"); d.Crop(d.Inside(an, 0), an); break; }
                     case "rotate": { need(1); double r = N(a[0]); if (r % 90 != 0) throw new ArgumentException("Rotate works in steps of 90 degrees. Use 'straighten' for small angles"); d.Turn((int)r); break; }
-                    case "flip": need(1); if (!"hv".Contains(char.ToLower(a[0][0]))) throw new ArgumentException("Flip horizontal or vertical"); d.Flip(char.ToLower(a[0][0]) == 'h'); break;
+                    case "flip": need(1); if (a[0] == "" || !"hv".Contains(char.ToLower(a[0][0]))) throw new ArgumentException("Flip horizontal or vertical"); d.Flip(char.ToLower(a[0][0]) == 'h'); break;
                     case "resize": { need(1); var t = a[0].ToLowerInvariant(); double w, h; if (t.Contains('x')) { var p = t.Split('x'); w = p[0] == "" ? W * N(p[1]) / H : N(p[0]); h = p[1] == "" ? H * w / W : N(p[1]); } else { double k = t.EndsWith("%") ? N(t.TrimEnd('%')) / 100 : N(t) / Math.Max(W, H); w = W * k; h = H * k; } d.Resize((int)Math.Max(1, Math.Round(w)), (int)Math.Max(1, Math.Round(h))); break; }
                     case "canvas": { need(2); d.Canvas((int)At(a[0], W), (int)At(a[1], H), a.Count > 2 ? Doc.C(a[2]) : Colors.Transparent); break; }
                     case "perspective": need(4); d.Perspective(a.Take(4).Select(x => Pt(x, d)).ToArray()); break;

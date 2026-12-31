@@ -23,10 +23,13 @@ namespace AioPlayer
             {
                 using (var m = new Mpv(new Dictionary<string, string> { {"config","no"},{"terminal","no"},{"load-scripts","no"},{"ytdl","no"},{"idle","yes"},{"vo","null"},{"vid","no"},{"sub-auto","no"},{"cover-art-auto","no"},{"ao","pcm"},{"ao-pcm-file",f},{"ao-pcm-waveheader","no"},{"audio-format","s16"},{"audio-samplerate","48000"},{"audio-channels","stereo"},{"demuxer-max-bytes","8MiB"},{"autocreate-playlist","no"},{"replaygain","no"} }))
                 {
-                    int r; m.CmdWait("loadfile", path); bool loaded = false;
+                    int r; if (Disk.Free(dir) < Disk.Keep) throw new Exception("there is too little free space on the disk to open songs for mixing"); m.CmdWait("loadfile", path); bool loaded = false; int looks = 0;
                     while (true)
                     {
                         if (stop != null && stop()) throw new OperationCanceledException(); int id = m.Wait(0.2, out r);
+                        // The length a file claims can be wrong, so what is really written counts too.
+                        if (loaded && ++looks % 5 == 0 && File.Exists(f)) { long n = 0; try { n = new FileInfo(f).Length; } catch { } if (n > 3700L * Hz * 4) throw new Exception("songs for mixing can be up to one hour long"); if (Disk.Free(dir) < Disk.Keep / 2) throw new Exception("there is too little free space on the disk to open songs for mixing"); }
+                        if (id == Mpv.Shutdown) throw new Exception("this file could not be read");
                         if (id == Mpv.FileLoaded) { loaded = true; double d; double.TryParse(m.Get("duration"), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out d); if (d > 3600) throw new Exception("songs for mixing can be up to one hour long"); s.Title = m.Get("metadata/by-key/title") ?? ""; s.Artist = m.Get("metadata/by-key/artist") ?? ""; }
                         if (id == Mpv.EndFile) { if (r == 4 || !loaded) throw new Exception("this file has no sound the player can read"); break; }
                     }
@@ -128,7 +131,7 @@ namespace AioPlayer
         public void Render(float[] l, float[] r, int n, double bpmNow)
         {
             float peak = 0; if (Song == null) { Array.Clear(l, 0, n); Array.Clear(r, 0, n); Meter = 0; g = 0; return; }
-            if (fxNow != Fx) { fxNow = Fx; if (line == null && Fx != "") line = new float[DjSong.Hz * 2 * 2]; if (line != null) Array.Clear(line, 0, line.Length); lineAt = 0; }
+            var fxWant = Fx ?? ""; if (fxNow != fxWant) { fxNow = fxWant; if (line == null && fxWant != "") line = new float[DjSong.Hz * 2 * 2]; if (line != null) Array.Clear(line, 0, line.Length); lineAt = 0; }
             if (Math.Abs(flt - Filter) > 0.0005f || passNow != flt) { flt += (float)(Filter - flt) * 0.35f; if (Math.Abs(flt - Filter) < 0.001) flt = (float)Filter; passNow = flt; if (flt != 0) for (int c = 0; c < 4; c++) pass[c].Pass(flt < 0, flt < 0 ? 18000 * Math.Pow(150.0 / 18000, -flt) : 25 * Math.Pow(7000.0 / 25, flt), 0.85); else for (int c = 0; c < 4; c++) pass[c].Clear(); }
             float want = (float)(Math.Pow(10, Trim / 20) * Volume); bool flat = Low == 1 && Mid == 1 && High == 1; double turn = Shift == 0 ? 1 : Math.Pow(2, Shift / 12.0), beat = bpmNow > 0 ? 60 * DjSong.Hz / bpmNow : DjSong.Hz / 2;
             for (int i = 0; i < n; i++)
@@ -235,10 +238,11 @@ namespace AioPlayer
             try
             {
                 main = new WaveOut(Device); if (Ear != "" && Ear != Device) try { ear = new WaveOut(Ear); } catch (Exception ex) { Trouble = "Headphones: " + ex.Message; }
-                while (run)
+                int bad = 0; while (run)
                 {
-                    Render(o, ear == null ? null : p); for (int i = 0; i < s.Length; i++) s[i] = (short)Math.Round(Math.Max(-1f, Math.Min(1f, o[i])) * 32767); var t = tape; if (t != null) { try { t.TryAdd((short[])s.Clone()); Recorded += (double)Block / DjSong.Hz; } catch (InvalidOperationException) { } }
-                    if (ear != null) { for (int i = 0; i < q.Length; i++) q[i] = (short)(p[i] * 32767); ear.Write(q, false); } if (!main.Write(s, true)) Late++;
+                    try { Render(o, ear == null ? null : p); bad = 0; } catch (Exception ex) { if (++bad > 20) throw; Trouble = ex.Message; Array.Clear(o, 0, o.Length); Array.Clear(p, 0, p.Length); }   // one bad block is silent; the music goes on
+                    for (int i = 0; i < s.Length; i++) s[i] = (short)Math.Round(Math.Max(-1f, Math.Min(1f, o[i])) * 32767); var t = tape; if (t != null) { try { t.TryAdd((short[])s.Clone()); Recorded += (double)Block / DjSong.Hz; } catch (InvalidOperationException) { } }
+                    if (ear != null) { for (int i = 0; i < q.Length; i++) q[i] = (short)(p[i] * 32767); try { ear.Write(q, false); } catch (Exception ex) { Trouble = "Headphones: " + ex.Message; var gone = ear; ear = null; gone.Dispose(); } } if (!main.Write(s, true)) Late++;
                 }
             }
             catch (Exception ex) { Trouble = ex.Message; run = false; }
@@ -246,10 +250,10 @@ namespace AioPlayer
         }
         public void StartTape(string file)
         {
-            var c = new BlockingCollection<short[]>(3000); Recording = file; Recorded = 0;
-            writer = new Thread(() => { using (var f = new FileStream(file, FileMode.CreateNew)) using (var w = new BinaryWriter(f)) { Action<long> head = n => { f.Position = 0; w.Write(0x46464952); w.Write((uint)Math.Min(uint.MaxValue, 36 + n)); w.Write(0x45564157); w.Write(0x20746D66); w.Write(16); w.Write((short)1); w.Write((short)2); w.Write(48000); w.Write(192000); w.Write((short)4); w.Write((short)16); w.Write(0x61746164); w.Write((uint)Math.Min(uint.MaxValue - 36, n)); }; head(0); long len = 0; var b = new byte[Block * 4]; foreach (var x in c.GetConsumingEnumerable()) { Buffer.BlockCopy(x, 0, b, 0, b.Length); w.Write(b); len += b.Length; if (len > 4200000000L) break; } head(len); } }) { IsBackground = true, Name = "dj recording" }; writer.Start(); tape = c;
+            var c = new BlockingCollection<short[]>(3000); Recording = file; Recorded = 0; if (Disk.Low(file)) { Recording = null; throw new IOException("there is too little free space on the disk"); }
+            writer = new Thread(() => { try { using (var f = new FileStream(file, FileMode.CreateNew)) using (var w = new BinaryWriter(f)) { Action<long> head = n => { f.Position = 0; w.Write(0x46464952); w.Write((uint)Math.Min(uint.MaxValue, 36 + n)); w.Write(0x45564157); w.Write(0x20746D66); w.Write(16); w.Write((short)1); w.Write((short)2); w.Write(48000); w.Write(192000); w.Write((short)4); w.Write((short)16); w.Write(0x61746164); w.Write((uint)Math.Min(uint.MaxValue - 36, n)); }; head(0); long len = 0; int blocks = 0; var b = new byte[Block * 4]; foreach (var x in c.GetConsumingEnumerable()) { Buffer.BlockCopy(x, 0, b, 0, b.Length); w.Write(b); len += b.Length; if (len > 4200000000L) break; if ((++blocks & 1023) == 0 && Disk.Low(file)) { Trouble = "Recording stopped: the disk is almost full"; break; } } head(len); } } catch (Exception ex) { Trouble = "Recording stopped: " + ex.Message; } finally { try { c.CompleteAdding(); } catch { } if (tape == c) { tape = null; Recording = null; } } }) { IsBackground = true, Name = "dj recording" }; tape = c; writer.Start();
         }
-        public void StopTape() { var t = tape; tape = null; if (t == null) return; t.CompleteAdding(); writer.Join(5000); Recording = null; }
+        public void StopTape() { var t = tape; tape = null; if (t == null) return; t.CompleteAdding(); if (writer != null) writer.Join(5000); Recording = null; }
         public void Dispose() { Stop(); lock (Gate) { foreach (var d in new[] { A, B }) { var s = d.Song; d.Put(null); if (s != null) s.Dispose(); } } }
     }
 

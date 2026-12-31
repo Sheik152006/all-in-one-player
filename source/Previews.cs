@@ -136,7 +136,7 @@ namespace AioPlayer
                     lock (gate)
                     {
                         if (g != gen) { g = gen; file = path; length = dur; fresh = true; idle = DateTime.UtcNow; }
-                        if (closed || path == null) { worker = null; return; }
+                        if (closed || path == null || broken) { worker = null; return; }   // a video that could not be read is not tried over and over
                         if (!fresh)
                         {
                             if (!looked) { looked = look = true; }
@@ -176,24 +176,31 @@ namespace AioPlayer
                     else if (kind == 3)
                     {
                         b = Grab(m, t, false, out at); if (b != null && exact && length < 180 && t - at > 1) b = Grab(m, t, true, out at); var s = new Shot { At = b == null ? t : at }; if (b != null) { s.Look = Feel(b); s.Jpg = Pack(b); } lock (gate) if (g == gen) shots[index] = s;
-                        if ((DateTime.UtcNow - told).TotalMilliseconds > 350) { told = DateTime.UtcNow; Tell(g); } Thread.Sleep(4);
+                        if ((DateTime.UtcNow - told).TotalMilliseconds > 350) { told = DateTime.UtcNow; Tell(g); } Thread.Sleep(Rest());
                     }
                     else { Sharpen(m, g, index, exact); Tell(g); }
                 }
             }
-            catch (Exception e) { log("Previews: " + e.Message); lock (gate) { broken = true; worker = null; } }
-            finally { if (m != null) { m.Dispose(); Memory.Trim(); } }
+            catch (Exception e) { log("Previews: " + e.Message); lock (gate) { if (g == gen || g == -1) broken = true; worker = null; } }
+            finally { try { if (m != null) { m.Dispose(); Memory.Trim(); } } catch { } }
+        }
+        // Looking through a whole video can wait: on battery, or with little free memory, it takes longer pauses.
+        static DateTime asked; static int pause = 4;
+        static int Rest()
+        {
+            if ((DateTime.UtcNow - asked).TotalSeconds > 10) { asked = DateTime.UtcNow; try { pause = System.Windows.SystemParameters.PowerLineStatus == System.Windows.PowerLineStatus.Offline ? 250 : Memory.Free < 700L << 20 ? 150 : 4; } catch { pause = 4; } } return pause;
         }
         void Tell(int g) { ui(() => { lock (gate) if (g != gen || closed) return; var c = Changed; if (c != null) c(); }); }
         void Send(int g, double t, BitmapSource b) { ui(() => { lock (gate) if (g != gen || closed) return; var c = Got; if (c != null) c(t, b); }); }
 
         Mpv Begin(string file, out bool exact, double length)
         {
-            exact = false; var m = new Mpv(new Dictionary<string, string> {
-                {"config","no"},{"terminal","no"},{"load-scripts","no"},{"ytdl","no"},{"vo","null"},{"ao","null"},{"aid","no"},{"sid","no"},{"sub-auto","no"},{"audio-file-auto","no"},{"cover-art-auto","no"},{"hwdec","no"},{"vd-lavc-threads","3"},
+            exact = false; bool large = Settings.Large;   // above Full HD only whole pictures are looked at, one at a time, so no others are decoded beside it
+            var m = new Mpv(new Dictionary<string, string> {
+                {"config","no"},{"terminal","no"},{"load-scripts","no"},{"ytdl","no"},{"vo","null"},{"ao","null"},{"aid","no"},{"sid","no"},{"sub-auto","no"},{"audio-file-auto","no"},{"cover-art-auto","no"},{"hwdec","no"},{"vd-lavc-threads",large ? "4" : "3"},{"vd-lavc-o",large ? "thread_type=slice" : ""},
                 {"vd-lavc-skiploopfilter","all"},{"vd-lavc-fast","yes"},{"hr-seek","no"},{"pause","yes"},{"idle","yes"},{"keep-open","always"},{"cache","no"},{"demuxer-readahead-secs","0"},{"demuxer-max-bytes","8MiB"},{"demuxer-max-back-bytes","0"},{"autocreate-playlist","no"},
                 {"vf","lavfi=[scale=w=-2:h=" + High + ":flags=bilinear]"}});
-            int reason; if (m.CmdWait("loadfile", file) >= 0) { var until = DateTime.UtcNow.AddSeconds(12); while (DateTime.UtcNow < until) { int id = m.Wait(0.5, out reason); if (id == Mpv.EndFile) break; if (id == Mpv.PlaybackRestart) { double h; double.TryParse(m.Get("video-params/h"), NumberStyles.Any, CultureInfo.InvariantCulture, out h); exact = h > 0 && h <= 1100; return m; } } }
+            int reason; if (m.CmdWait("loadfile", file) >= 0) { var until = DateTime.UtcNow.AddSeconds(12); while (DateTime.UtcNow < until) { int id = m.Wait(0.5, out reason); if (id == Mpv.EndFile) break; if (id == Mpv.PlaybackRestart) { double h; double.TryParse(m.Get("video-params/h"), NumberStyles.Any, CultureInfo.InvariantCulture, out h); exact = !large && h > 0 && h <= 1100; return m; } } }
             m.Dispose(); return null;
         }
         BitmapSource Grab(Mpv m, double t, bool exact, out double at)

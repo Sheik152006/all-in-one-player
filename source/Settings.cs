@@ -53,20 +53,43 @@ namespace AioPlayer
 
         public string ShotDir { get { return ShotFolder != "" ? ShotFolder : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "All-in-One Player"); } }
 
+        static readonly Dictionary<string, double[]> Limits = new Dictionary<string, double[]> {
+            {"Speed", new[]{0.1, 8}}, {"SeekSmall", new[]{1.0, 60}}, {"SeekLarge", new[]{5.0, 600}}, {"AudioDelay", new[]{-60.0, 60}}, {"VolumeMax", new[]{100.0, 300}}, {"Bass", new[]{-20.0, 20}}, {"Treble", new[]{-20.0, 20}}, {"Balance", new[]{-100.0, 100}}, {"Width", new[]{0.0, 300}}, {"Pitch", new[]{-24.0, 24}}, {"RoomSize", new[]{0.0, 100}}, {"GainPreamp", new[]{-15.0, 15}},
+            {"BeatVolume", new[]{0.0, 1.5}}, {"PadVolume", new[]{0.0, 1.5}}, {"DjStretch", new[]{0.0, 100}}, {"DjMaster", new[]{0.0, 1.5}}, {"DjRange", new[]{1.0, 100}}, {"SubSize", new[]{4.0, 300}}, {"SubBorder", new[]{0.0, 20}}, {"SubPos", new[]{0.0, 150}}, {"SubDelay", new[]{-3600.0, 3600}},
+            {"Brightness", new[]{-100.0, 100}}, {"Contrast", new[]{-100.0, 100}}, {"Saturation", new[]{-100.0, 100}}, {"Gamma", new[]{-100.0, 100}}, {"Hue", new[]{-100.0, 100}}, {"LutStrength", new[]{0.0, 100}}, {"EqPreamp", new[]{-24.0, 24}}, {"SlideSeconds", new[]{0.5, 3600}}, {"ShotQuality", new[]{1.0, 100}},
+            {"ThumbSize", new[]{60.0, 600}}, {"ThumbWorkers", new[]{1.0, 4}}, {"CacheMb", new[]{20.0, 10000}}, {"Volume", new[]{0.0, 300}}, {"PipWidth", new[]{120.0, 4000}} };
+        static bool Whole(double[] a, int n) { return a != null && a.Length == n && !a.Any(x => double.IsNaN(x) || double.IsInfinity(x) || Math.Abs(x) > 1e6); }
+        // A damaged or hand-edited file must not stop the program: what cannot be used goes back to its first value.
+        public void Repair()
+        {
+            var first = new Settings();
+            foreach (var f in typeof(Settings).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+            {
+                if (f.FieldType == typeof(string)) { if (f.GetValue(this) == null) f.SetValue(this, f.GetValue(first)); }
+                else if (f.FieldType == typeof(double)) { double v = (double)f.GetValue(this); double[] r; if (double.IsNaN(v) || double.IsInfinity(v)) f.SetValue(this, f.GetValue(first)); else if (Limits.TryGetValue(f.Name, out r)) f.SetValue(this, Math.Max(r[0], Math.Min(r[1], v))); }
+            }
+            var colour = new System.Text.RegularExpressions.Regex("^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$"); if (!colour.IsMatch(SubColor)) SubColor = first.SubColor; if (!colour.IsMatch(SubBorderColor)) SubBorderColor = first.SubBorderColor;
+            if (SetMinutes < 0 || SetMinutes > 1440) SetMinutes = first.SetMinutes; if (!Whole(EqBands, 10)) EqBands = new double[10]; for (int i = 0; i < 10; i++) EqBands[i] = Math.Max(-24, Math.Min(24, EqBands[i]));
+            if (Window != null && !Whole(Window, 4)) Window = null; if (PipAt != null && !Whole(PipAt, 2)) PipAt = null;
+            Keys = (Keys ?? new Dictionary<string, string>()).Where(x => x.Value != null).ToDictionary(x => x.Key, x => x.Value); MusicFolders = (MusicFolders ?? new List<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).ToList(); EqMine = (EqMine ?? new Dictionary<string, double[]>()).Where(x => Whole(x.Value, 11)).ToDictionary(x => x.Key, x => x.Value);
+        }
+
         public Settings Defaults()
         {
             return new Settings { Volume = Volume, Muted = Muted, LastFolder = LastFolder, Filter = Filter, Sort = Sort, Window = Window, Maximized = Maximized, SongSort = SongSort, DjOut = DjOut, DjPhones = DjPhones, MusicFolders = MusicFolders, PipWidth = PipWidth, PipAt = PipAt, EqMine = EqMine };
         }
 
         // Every playback setting as engine properties. Changing a setting sends only what differs.
+        // Above Full HD the picture is made smaller anyway, so the fine filter for its colours only costs frames.
+        internal static bool Large, Quick;   // Quick: also many frames a second, so it is made smaller in one step
         public Dictionary<string, string> Engine()
         {
             Func<bool, string> yn = b => b ? "yes" : "no"; Func<double, string> n = Mpv.N;
             var d = new Dictionary<string, string>();
-            d["hwdec"] = Hwdec; d["vo"] = VideoOutput; d["gpu-api"] = GpuApi; d["scale"] = Scaler; d["cscale"] = Scaler == "bilinear" ? "bilinear" : "lanczos";
-            d["dscale"] = Scaler == "bilinear" ? "bilinear" : "hermite";
+            d["hwdec"] = Hwdec; d["vo"] = VideoOutput; d["gpu-api"] = GpuApi; d["scale"] = Scaler; d["cscale"] = Scaler == "bilinear" || Large ? "bilinear" : "lanczos";
+            bool one = Large && Quick; d["dscale"] = Scaler == "bilinear" || one ? "bilinear" : "hermite"; d["correct-downscaling"] = yn(!one);
             d["deband"] = yn(Deband); d["deinterlace"] = Deinterlace; d["tone-mapping"] = ToneMapping; d["video-aspect-override"] = Aspect;
-            d["hwdec-extra-frames"] = Smooth ? "6" : "3"; d["video-sync"] = Smooth ? "display-resample" : "audio"; d["interpolation"] = yn(Smooth);
+            d["hwdec-extra-frames"] = Smooth ? "6" : "2"; d["hwdec-threads"] = "1";   /* the graphics chip needs no more, and each one holds a whole picture */ d["video-sync"] = Smooth ? "display-resample" : "audio"; d["interpolation"] = yn(Smooth);
             d["audio-device"] = AudioDevice; d["audio-exclusive"] = yn(Exclusive); d["audio-channels"] = Channels == "mono" ? "auto-safe" : Channels; d["alang"] = AudioLang; d["audio-delay"] = n(AudioDelay);
             d["volume-max"] = n(VolumeMax); d["audio-pitch-correction"] = yn(PitchCorrect); d["hr-seek"] = PreciseSeek ? "yes" : "default";
             d["sub-visibility"] = yn(SubShow); d["sub-ass-override"] = SubForce ? "force" : "scale"; d["sub-auto"] = SubAuto; d["slang"] = SubLang; d["sub-font"] = SubFont;
@@ -124,9 +147,8 @@ namespace AioPlayer
         {
             Dir = dir; Directory.CreateDirectory(dir);
             var s = Load<Settings>("settings.json"); if (s != null) S = s;
-            if (S.EqBands == null || S.EqBands.Length != 10) S.EqBands = new double[10];
-            if (S.Keys == null) S.Keys = new Dictionary<string, string>(); if (S.MusicFolders == null) S.MusicFolders = new List<string>(); if (S.EqMine == null) S.EqMine = new Dictionary<string, double[]>(); foreach (var k in S.EqMine.Where(x => x.Value == null || x.Value.Length != 11).Select(x => x.Key).ToList()) S.EqMine.Remove(k);
-            var h = Load<Dictionary<string, Seen>>("history.json"); if (h != null) foreach (var x in h) History[x.Key] = x.Value;
+            S.Repair();
+            var h = Load<Dictionary<string, Seen>>("history.json"); if (h != null) foreach (var x in h) if (x.Value != null && !double.IsNaN(x.Value.Pos + x.Value.Dur) && !double.IsInfinity(x.Value.Pos + x.Value.Dur)) History[x.Key] = x.Value;
         }
         T Load<T>(string name) where T : class
         {
@@ -138,26 +160,45 @@ namespace AioPlayer
         {
             try
             {
-                var p = Path.Combine(Dir, name); File.WriteAllText(p + ".tmp", js.Serialize(o));
-                if (File.Exists(p)) File.Replace(p + ".tmp", p, null); else File.Move(p + ".tmp", p);
+                var p = Path.Combine(Dir, name); var text = js.Serialize(o); string was; if (wrote.TryGetValue(name, out was) && was == text && File.Exists(p)) return;   // nothing new: leave the disk alone
+                wrote[name] = null; File.WriteAllText(p + ".tmp", text);
+                if (File.Exists(p)) File.Replace(p + ".tmp", p, null); else File.Move(p + ".tmp", p); wrote[name] = text;
             }
             catch (Exception ex) { Log("Could not save " + name + ": " + ex.Message); }
         }
+        readonly Dictionary<string, string> wrote = new Dictionary<string, string>();
         public void SaveSettings() { Write("settings.json", S); }
         public void SaveHistory()
         {
             if (History.Count > 500) foreach (var k in History.OrderBy(x => x.Value.When).Take(History.Count - 500).Select(x => x.Key).ToList()) History.Remove(k);
             Write("history.json", new Dictionary<string, Seen>(History));
         }
+        readonly object logGate = new object(); string logLast; int logSame; DateTime logMinute; int logCount;
+        // The same line again and again, or very many lines, must not keep the disk busy.
         public void Log(string s)
         {
             try
             {
-                var p = Path.Combine(Dir, "log.txt"); if (File.Exists(p) && new FileInfo(p).Length > 500000) File.Delete(p);
-                File.AppendAllText(p, DateTime.Now.ToString("s") + " " + s + "\r\n");
+                lock (logGate)
+                {
+                    var now = DateTime.UtcNow; if ((now - logMinute).TotalSeconds > 60) { logMinute = now; logCount = 0; }
+                    if (s == logLast) { logSame++; if (logSame > 3 && (logSame & (logSame - 1)) != 0) return; s += " (" + (logSame + 1) + " times)"; } else { logLast = s; logSame = 0; }
+                    if (++logCount > 60) return; if (s.Length > 6000) s = s.Substring(0, 6000);
+                    var p = Path.Combine(Dir, "log.txt"); if (File.Exists(p) && new FileInfo(p).Length > 500000) File.Delete(p);
+                    File.AppendAllText(p, DateTime.Now.ToString("s") + " " + s + "\r\n");
+                }
             }
             catch { }
         }
+    }
+
+    // Free space, so that recordings and temporary files never fill a disk.
+    public static class Disk
+    {
+        public const long Keep = 2L << 30;
+        // Bytes free on the disk that holds this path; very large when it cannot be told, for example on a network share.
+        public static long Free(string path) { try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))).AvailableFreeSpace; } catch { return long.MaxValue / 2; } }
+        public static bool Low(string path) { return Free(path) < Keep; }
     }
 
     public static class Media
@@ -186,7 +227,7 @@ namespace AioPlayer
         {
             var l = new List<string>();
             try { foreach (var f in new DirectoryInfo(dir).EnumerateFiles()) if (Playable(f.Name) && (f.Attributes & FileAttributes.Hidden) == 0) l.Add(f.FullName); } catch { }
-            l.Sort((a, b) => Natural(Path.GetFileName(a), Path.GetFileName(b))); return l;
+            return l.OrderBy(x => Path.GetFileName(x), Comparer<string>.Create(Natural)).ToList();
         }
         public static List<string> ReadList(string path)
         {
@@ -200,7 +241,7 @@ namespace AioPlayer
         }
         public static string Time(double s)
         {
-            if (double.IsNaN(s) || s < 0) s = 0; var t = TimeSpan.FromSeconds(Math.Floor(s));
+            if (double.IsNaN(s) || s < 0) s = 0; if (s > 3.6e8) s = 3.6e8; var t = TimeSpan.FromSeconds(Math.Floor(s));
             return t.TotalHours >= 1 ? string.Format("{0}:{1:00}:{2:00}", (int)t.TotalHours, t.Minutes, t.Seconds) : string.Format("{0}:{1:00}", t.Minutes, t.Seconds);
         }
         public static string Size(double b)

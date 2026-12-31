@@ -74,9 +74,9 @@ namespace AioPlayer
         void BuildDj()
         {
             Page("Dj.xaml", "DjView"); if (!S.AutoNew) { S.AutoNew = true; if (S.AutoStyle == "Smooth") S.AutoStyle = "Live DJ"; if (S.AutoOrder == 0) S.AutoOrder = 4; SaveSoon(); } Dj = new DjMixer { Master = S.DjMaster, Curve = S.DjCurve, Device = S.DjOut, Ear = S.DjPhones }; Dj.Style = AutoStyle.All.FirstOrDefault(x => x.Name == S.AutoStyle) ?? AutoStyle.All[0]; Dj.MaxStretch = S.DjStretch / 100; try { if (Directory.Exists(DjTemp)) foreach (var f in Directory.GetFiles(DjTemp, "*.pcm")) try { File.Delete(f); } catch { } } catch { }
-            marks = new Dictionary<string, DjMark>(StringComparer.OrdinalIgnoreCase); try { var p = Path.Combine(Store.Dir, "dj.json"); if (File.Exists(p)) foreach (var x in new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<List<DjMark>>(File.ReadAllText(p))) marks[x.Path] = x; } catch (Exception ex) { Store.Log("dj.json: " + ex.Message); }
+            marks = new Dictionary<string, DjMark>(StringComparer.OrdinalIgnoreCase); try { var p = Path.Combine(Store.Dir, "dj.json"); if (File.Exists(p)) foreach (var x in new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<List<DjMark>>(File.ReadAllText(p)) ?? new List<DjMark>()) if (x != null && x.Path != null) marks[x.Path] = x; } catch (Exception ex) { Store.Log("dj.json: " + ex.Message); }
             deckA = (FrameworkElement)XamlReader.Parse(Resource("Deck.xaml").Replace("@D@", "A")); deckB = (FrameworkElement)XamlReader.Parse(Resource("Deck.xaml").Replace("@D@", "B")); F<Border>("SlotA").Child = deckA; F<Border>("SlotB").Child = deckB; WireDeck(Dj.A, "A"); WireDeck(Dj.B, "B");
-            djTick = Timer(33, DjShow); djRest = Timer(60000, () => { djRest.Stop(); if (View != "dj" && !Dj.A.Playing && !Dj.B.Playing && !Dj.Box.On) Dj.Stop(); });
+            djTick = Timer(33, () => { try { DjShow(); } finally { settingDj = false; } }); djRest = Timer(60000, () => { djRest.Stop(); if (View != "dj" && !Dj.A.Playing && !Dj.B.Playing && !Dj.Box.On) Dj.Stop(); });
             var x1 = F<Slider>("DjCross"); x1.ValueChanged += (s, e) => { if (!settingDj) Dj.Cross = Math.Abs(e.NewValue) < 0.03 ? 0 : e.NewValue; }; x1.MouseDoubleClick += (s, e) => { x1.ReleaseMouseCapture(); x1.Value = 0; }; var ms = F<Slider>("DjMaster"); ms.Value = S.DjMaster; ms.ValueChanged += (s, e) => { Dj.Master = S.DjMaster = e.NewValue; SaveSoon(); };
             var cv = F<ComboBox>("DjCurve"); foreach (var c in new[] { "Smooth", "Straight", "Sharp" }) cv.Items.Add(c); cv.SelectedItem = S.DjCurve; cv.SelectionChanged += (s, e) => { Dj.Curve = S.DjCurve = (string)cv.SelectedItem; SaveSoon(); };
             var st = F<ComboBox>("AutoStyle"); foreach (var c in AutoStyle.All) st.Items.Add(c.Name); st.SelectedItem = Dj.Style.Name; F<TextBlock>("AutoNote").Text = Dj.Style.Note; st.SelectionChanged += (s, e) => { Dj.Style = AutoStyle.All[st.SelectedIndex]; S.AutoStyle = Dj.Style.Name; F<TextBlock>("AutoNote").Text = Dj.Style.Note; SaveSoon(); };
@@ -145,9 +145,11 @@ namespace AioPlayer
             int w = d == Dj.A ? 0 : 1, id = ++djLoad[w]; DjProblem = ""; P<TextBlock>(d, "Title").Text = "Preparing " + Path.GetFileNameWithoutExtension(path) + "…"; P<TextBlock>(d, "Artist").Text = ""; var done = new TaskCompletionSource<bool>();
             Task.Run(() => DjSong.Load(path, DjTemp, () => closing || djLoad[w] != id)).ContinueWith(t => Ui(() =>
             {
+                try {   // whatever happens here, whoever waits for the song gets an answer
                 if (t.IsFaulted) { var x = t.Exception.InnerException; if (djLoad[w] == id && !closing) { DjProblem = x.Message; if (!(x is OperationCanceledException)) { Store.Log("DJ " + Path.GetExtension(path) + ": " + x.Message); Say("“" + Path.GetFileName(path) + "” could not be loaded: " + x.Message); } ShowSong(d); } done.SetResult(false); return; }
                 if (closing || djLoad[w] != id || d.Playing || still != null && !still()) { t.Result.Dispose(); done.SetResult(false); return; } DjSong old; lock (Dj.Gate) { old = d.Song; d.Put(t.Result); d.Rate = 1; DjMark k; if (marks.TryGetValue(path, out k)) { if (k.Bpm > 0) d.Song.Bpm = k.Bpm; if (k.Beat0 >= 0) d.Song.Beat0 = k.Beat0; if (k.Hot != null && k.Hot.Length == 8) d.Hot = (double[])k.Hot.Clone(); } } if (old != null) old.Dispose();
                 DjAnalysis.Map(d.Song); if (still != null && S.AutoCues && d.Hot.All(x => x < 0)) SetCues(d); Learn(path, d.Song); var s = Music.Find(path) ?? djFiles.FirstOrDefault(x => x.Path == path); if (s != null && s.Bpm != d.Song.Bpm) { s.Bpm = d.Song.Bpm; s.Raise("Tempo"); Music.SaveSoon(); } if (s != null) s.Key = d.Song.Key; ShowSong(d); ShowRate(d); done.SetResult(true);
+                } finally { done.TrySetResult(false); }
             })); return done.Task;
         }
         void ShowSong(DjDeck d) { var s = d.Song; P<TextBlock>(d, "Title").Text = s == null ? "Drop a song here" : s.Title; P<TextBlock>(d, "Artist").Text = s == null ? "" : s.Artist; P<TextBlock>(d, "Key").Text = s == null ? "" : s.Key; }
@@ -175,8 +177,10 @@ namespace AioPlayer
         public void StartAuto(List<Song> l) { StartAuto(l, false); }
         async void StartAuto(List<Song> l, bool set)
         {
+            try {
             plannedOn = set; autoSet(); l = l.Where(s => File.Exists(s.Path)).ToList(); if (l.Count < 2) { Say("Auto DJ needs at least two songs in the list"); return; } if (S.AutoOrder == 1 && !set) { var f = l[0]; l = l.Skip(1).OrderBy(_ => rnd.Next()).ToList(); l.Insert(0, f); } queueAuto = l; queueAt = 0; autoStep = 0; Dj.More = true; Dj.A.Playing = Dj.B.Playing = false; if (M && !Paused) Engine.Set("pause", true); foreach (var d in new[] { Dj.A, Dj.B }) { d.Listen = false; P<ToggleButton>(d, "Listen").IsChecked = false; }
             loadingNext = true; bool ok = false; int run = ++autoRun; while (!ok && queueAt < queueAuto.Count && run == autoRun) ok = await LoadDeck(Dj.A, queueAuto[queueAt++].Path, () => run == autoRun); loadingNext = false; if (!ok || run != autoRun) return; Eject(Dj.B); Need(); Dj.StartAuto(Dj.A); if (Dj.Recording == null) played.Clear(); NotePlayed(); MarkPlan(); djTick.Start(); Prepare();
+            } catch (Exception ex) { loadingNext = false; Store.Log("Auto DJ: " + ex); Say("Auto DJ could not start: " + ex.Message); }
         }
         int autoRun;
         public void StopAuto() { bool set = plannedOn; autoRun++; Dj.More = false; loadingNext = false; Dj.StopAuto(); if (set && S.SetTape && Dj.Recording != null) Tape(); plannedOn = false; }

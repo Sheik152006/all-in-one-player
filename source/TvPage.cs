@@ -134,6 +134,23 @@ namespace AioPlayer
                 if (id != loadId || t.IsFaulted || LiveNow != l) return; LiveFrom = t.Result[0]; LiveTo = t.Result[1]; if (t.Result[2] > 4e9 && LiveTo - Pos < 30 && !Paused) { Reopen(); return; }
             }));
         }
+        // Every ten seconds, also while the window is small or hidden: neither the rewind file nor a recording may fill the disk.
+        bool guarding; bool Rewind { get { return S.TvRewind && !Disk.Low(Path.GetTempPath()); } }
+        void LiveGuard()
+        {
+            if (guarding || LiveNow == null && RecFile == null && Tapes.Count == 0) return; guarding = true; var e = Engine; var l = LiveNow; int id = loadId; string rec = RecFile; var tapes = Tapes.ToList();
+            Task.Run(() =>
+            {
+                bool recLow = rec != null && Disk.Low(rec); var full = tapes.Where(t => Disk.Low(t.File_)).ToList(); double held = 0; if (l != null && l.Tv && !l.Past && e != null) { var c = Regex.Match(e.Get("demuxer-cache-state") ?? "", "\"file-cache-bytes\":([0-9]+)"); if (c.Success) held = D(c.Groups[1].Value); }
+                bool drop = held > 8e9 || held > 1e8 && Disk.Low(Path.GetTempPath()); return Tuple.Create(recLow, full, drop);
+            }).ContinueWith(t => Ui(() =>
+            {
+                guarding = false; if (closing || t.IsFaulted) return; var r = t.Result;
+                if (r.Item1 && RecFile == rec) { RecStop(false); Say("Recording stopped: the disk is almost full"); }
+                foreach (var x in r.Item2) if (Tapes.Contains(x)) { EndTape(x, false); if (radio != null) radio.Plans.Remove((Plan)x.Tag); SaveRadio(); PlansChanged(); Say("Recording stopped: the disk is almost full"); }
+                if (r.Item3 && id == loadId && LiveNow == l) { bool p = Paused; Reopen(); if (p) Engine.Set("pause", true); }
+            }));
+        }
         static double D(string s) { double v; double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out v); return v; }
         public bool CanWind { get { return LiveNow != null && !LiveNow.Past && LiveTo - LiveFrom > 8; } } public double Behind { get { return Math.Max(0, LiveTo - Pos); } }
         void LiveSeek(double s)
@@ -147,7 +164,7 @@ namespace AioPlayer
         string RecName(string channel, string title, bool video) { Directory.CreateDirectory(RecDir); var n = Regex.Replace(string.Join(" - ", new[] { channel, title }.Where(x => !string.IsNullOrEmpty(x))), "[\\\\/:*?\"<>|\\x00-\\x1f]+", " ").Trim().TrimEnd('.'); if (n.Length > 110) n = n.Substring(0, 110).Trim(); if (n == "") n = "Recording"; n += " " + DateTime.Now.ToString("yyyy-MM-dd HH.mm"); string ext = video ? ".mkv" : ".mka", f = Path.Combine(RecDir, n + ext); for (int i = 2; File.Exists(f); i++) f = Path.Combine(RecDir, n + " (" + i + ")" + ext); return f; }
         public void ToggleRecord()
         {
-            if (RecFile != null) { RecStop(true); return; } var s = LiveNow; if (s == null) { Say("Only radio and TV can be recorded"); return; } try { var p = TvGuide == null || !s.Tv ? null : TvGuide.At(s, Show.Now); RecFile = RecName(s.Name, s.Past || p == null ? "" : p.Title, Kind == Kind.Video); Engine.Set("stream-record", RecFile); Say("Recording"); } catch (Exception ex) { RecFile = null; Say("It could not be recorded: " + ex.Message); } RecLabel();
+            if (RecFile != null) { RecStop(true); return; } var s = LiveNow; if (s == null) { Say("Only radio and TV can be recorded"); return; } try { Directory.CreateDirectory(RecDir); if (Disk.Low(RecDir)) { Say("There is too little free space on the disk to record"); return; } var p = TvGuide == null || !s.Tv ? null : TvGuide.At(s, Show.Now); RecFile = RecName(s.Name, s.Past || p == null ? "" : p.Title, Kind == Kind.Video); Engine.Set("stream-record", RecFile); Say("Recording"); } catch (Exception ex) { RecFile = null; Say("It could not be recorded: " + ex.Message); } RecLabel();
         }
         void RecStop(bool say)
         {
@@ -178,7 +195,7 @@ namespace AioPlayer
             foreach (var t in Tapes.ToList()) if (now > t.Until) { var p = (Plan)t.Tag; EndTape(t, true); radio.Plans.Remove(p); changed = true; } else if (t.Done) { EndTape(t, false); }
             foreach (var p in radio.Plans.ToList())
             {
-                if (p.Record) { if (now >= p.From - 20 && now < p.To && !Tapes.Any(t => t.Tag == p)) { int n; tapeTries.TryGetValue(p, out n); if (n > 5) { radio.Plans.Remove(p); changed = true; Say(p.Name + " could not be recorded"); continue; } tapeTries[p] = n + 1; try { Tapes.Add(new Tape(new Station { Name = p.Name, Url = p.Url, Agent = p.Agent, Referer = p.Referer, Tv = true }, RecName(p.Name, p.Title == "Recording" ? "" : p.Title, true), p.To + (p.Title == "Recording" ? 0 : 60)) { Tag = p }); changed = true; } catch (Exception ex) { Store.Log("Record: " + ex.Message); } } }
+                if (p.Record) { if (now >= p.From - 20 && now < p.To && !Tapes.Any(t => t.Tag == p)) { int n; tapeTries.TryGetValue(p, out n); if (n > 5) { radio.Plans.Remove(p); changed = true; Say(p.Name + " could not be recorded"); continue; } tapeTries[p] = n + 1; try { Directory.CreateDirectory(RecDir); if (Disk.Low(RecDir)) { radio.Plans.Remove(p); changed = true; Say(p.Name + " could not be recorded: the disk is almost full"); continue; } Tapes.Add(new Tape(new Station { Name = p.Name, Url = p.Url, Agent = p.Agent, Referer = p.Referer, Tv = true }, RecName(p.Name, p.Title == "Recording" ? "" : p.Title, true), p.To + (p.Title == "Recording" ? 0 : 60)) { Tag = p }); changed = true; } catch (Exception ex) { Store.Log("Record: " + ex.Message); } } }
                 else if (!p.Told && now >= p.From - 60) { p.Told = true; changed = true; if (now < p.To) Remind(p); radio.Plans.Remove(p); }
             }
             if (changed) { SaveRadio(); PlansChanged(); } PlanClock();
@@ -192,7 +209,7 @@ namespace AioPlayer
         {
             var l = radio.Plans.OrderBy(x => x.From).Select(p => new Station { Name = p.Title == "Recording" ? p.Name : p.Title, Url = p.Url, Agent = p.Agent, Referer = p.Referer, Tv = true, Note = (p.Record ? Tapes.Any(t => t.Tag == p) ? "Recording now" : "Will be recorded" : "Reminder") + " \u00B7 " + p.Name + " \u00B7 " + new Show { From = p.From, To = p.To }.Day + " " + new Show { From = p.From, To = p.To }.Hours, Plan = p }).ToList(); ShowStations(l, "Reminders and recordings", "These work while the player is open. Recordings go to " + RecDir, false, false);
         }
-        void OpenRecordings() { Directory.CreateDirectory(RecDir); System.Diagnostics.Process.Start("explorer.exe", "\"" + RecDir + "\""); }
+        void OpenRecordings() { try { Directory.CreateDirectory(RecDir); System.Diagnostics.Process.Start("explorer.exe", "\"" + RecDir + "\""); } catch (Exception ex) { Say("The folder for recordings could not be opened: " + ex.Message); } }
         void TvClose() { if (planTimer != null) planTimer.Stop(); if (RecFile != null) RecStop(false); foreach (var t in Tapes.ToList()) t.Dispose(); Tapes.Clear(); if (Card1 != null) Card1.Close(); }
     }
 }

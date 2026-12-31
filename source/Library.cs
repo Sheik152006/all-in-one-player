@@ -46,7 +46,7 @@ namespace AioPlayer
         void OpenTile()
         {
             var t = F<ListBox>("Tiles").SelectedItem as Tile; if (t == null) return; if (t.Kind == Kind.Folder) { GoFolder(t.Path); return; }
-            var sel = F<ListBox>("Tiles").SelectedItems.Cast<Tile>().Where(x => x.Kind != Kind.Folder).ToList(); if (sel.Count > 1) { SetList(sel.OrderBy(x => ShownTiles.IndexOf(x)).Select(x => x.Path).ToList(), 0); return; }
+            var sel = F<ListBox>("Tiles").SelectedItems.Cast<Tile>().Where(x => x.Kind != Kind.Folder).ToList(); if (sel.Count > 1) { var picked = new HashSet<Tile>(sel); SetList(ShownTiles.Where(x => picked.Contains(x)).Select(x => x.Path).ToList(), 0); return; }
             var l = ShownTiles.Where(x => x.Kind != Kind.Folder).ToList(); if (S.FolderPlaylist) SetList(l.Select(x => x.Path).ToList(), l.IndexOf(t)); else SetList(new[] { t.Path }, 0);
         }
 
@@ -76,11 +76,12 @@ namespace AioPlayer
             var q = F<TextBox>("SearchBox").Text.Trim(); IEnumerable<Tile> l = all; var kinds = new Dictionary<string, Kind> { {"photo", Kind.Photo}, {"video", Kind.Video}, {"audio", Kind.Audio} };
             Kind k; if (kinds.TryGetValue(S.Filter, out k)) l = l.Where(t => t.Kind == k || t.Kind == Kind.Folder); if (q != "") l = l.Where(t => t.Name.IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0);
             var r = l.ToList(); Comparison<Tile> name = (a, b) => Media.Natural(a.Name, b.Name);
-            r.Sort((a, b) =>
+            // This way of sorting cannot fail, whatever order Windows gives for odd names.
+            r = r.OrderBy(x => x, Comparer<Tile>.Create((a, b) =>
             {
                 if (folder == "") return a.Order.CompareTo(b.Order); int f = (a.Kind == Kind.Folder ? 0 : 1).CompareTo(b.Kind == Kind.Folder ? 0 : 1); if (f != 0) return f;
                 int c = S.Sort == "new" ? b.Date.CompareTo(a.Date) : S.Sort == "old" ? a.Date.CompareTo(b.Date) : S.Sort == "size" ? b.Size.CompareTo(a.Size) : S.Sort == "type" ? string.Compare(Path.GetExtension(a.Name), Path.GetExtension(b.Name), StringComparison.OrdinalIgnoreCase) : 0; return c != 0 ? c : name(a, b);
-            });
+            })).ToList();
             foreach (var t in ShownTiles) Thumbs.Drop(t); ShownTiles = r; F<ListBox>("Tiles").ItemsSource = r;
             var e = F<TextBlock>("LibEmpty"); e.Visibility = Vis(r.Count == 0); e.Text = q != "" ? "No file or folder here has “" + q + "” in its name." : folder == "" ? "Files you open will be listed here." : S.Filter != "all" && all.Count > 0 ? "Nothing of this type in this folder. Choose All to see everything." : "No photos, videos or audio in this folder. Choose another folder, or drop files on this window.";
         }

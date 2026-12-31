@@ -141,8 +141,9 @@ namespace AioPlayer
     {
         public static readonly DependencyProperty ItemWidthProperty = DependencyProperty.Register("ItemWidth", typeof(double), typeof(TilePanel), new FrameworkPropertyMetadata(180.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
         public static readonly DependencyProperty ItemHeightProperty = DependencyProperty.Register("ItemHeight", typeof(double), typeof(TilePanel), new FrameworkPropertyMetadata(180.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
-        public double ItemWidth { get { return (double)GetValue(ItemWidthProperty); } set { SetValue(ItemWidthProperty, value); } }
-        public double ItemHeight { get { return (double)GetValue(ItemHeightProperty); } set { SetValue(ItemHeightProperty, value); } }
+        static double Real(double v) { return v >= 8 ? v : 8; }   // a size of nothing would ask for endless rows
+        public double ItemWidth { get { return Real((double)GetValue(ItemWidthProperty)); } set { SetValue(ItemWidthProperty, value); } }
+        public double ItemHeight { get { return Real((double)GetValue(ItemHeightProperty)); } set { SetValue(ItemHeightProperty, value); } }
         public static event Action<object> Shown, Hidden;
         Size extent, view; double top; int cols = 1;
 

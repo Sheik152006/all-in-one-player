@@ -38,7 +38,7 @@ namespace AioPlayer
                 }
                 if (s.Layers.Count == 0) return null; foreach (var l in s.Layers) if (l.Clip) { int at = s.Layers.IndexOf(l) - 1; while (at >= 0 && s.Layers[at].Clip) at--; if (at < 0 || s.Layers[at].Group != l.Group) l.Clip = false; } s.Active = s.Layers.Count - 1; if (left > 0) note = left == 1 ? "One adjustment or empty layer of this file is not supported and was left out" : left + " adjustment or empty layers of this file are not supported and were left out"; return new Doc { Path = path, S = s };
             }
-            catch (IndexOutOfRangeException) { return null; } catch (ArgumentException) { return null; } catch (InvalidDataException) { return null; }
+            catch (IndexOutOfRangeException) { return null; } catch (ArgumentException) { return null; } catch (InvalidDataException) { return null; } catch (OverflowException) { return null; } catch (OutOfMemoryException) { return null; } catch (IOException) { return null; }
         }
         static int Mode(string k) { int i = Array.IndexOf(Keys, k); return i < 0 ? 0 : i; }
         static byte[] Plane(In i, int len, int w, int h, int depth)

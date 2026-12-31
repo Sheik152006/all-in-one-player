@@ -307,7 +307,7 @@ namespace AioPlayer
         }
 
         // ---------- saving ----------
-        public BitmapSource Image(int longest = 0) { var b = BitmapSource.Create(S.W, S.H, 96, 96, PixelFormats.Pbgra32, null, Render.Flat(S), S.W * 4); if (longest > 0 && Math.Max(S.W, S.H) > longest) { double k = (double)longest / Math.Max(S.W, S.H); int w = Math.Max(1, (int)Math.Round(S.W * k)), h = Math.Max(1, (int)Math.Round(S.H * k)); var p = new Pix(S.W, S.H, 4, Render.Flat(S)); b = BitmapSource.Create(w, h, 96, 96, PixelFormats.Pbgra32, null, Resample(p, w, h, new Matrix((double)S.W / w, 0, 0, (double)S.H / h, 0, 0)), w * 4); } b.Freeze(); return b; }
+        public BitmapSource Image(int longest = 0) { var flat = Render.Flat(S); var b = BitmapSource.Create(S.W, S.H, 96, 96, PixelFormats.Pbgra32, null, flat, S.W * 4); if (longest > 0 && Math.Max(S.W, S.H) > longest) { double k = (double)longest / Math.Max(S.W, S.H); int w = Math.Max(1, (int)Math.Round(S.W * k)), h = Math.Max(1, (int)Math.Round(S.H * k)); var p = new Pix(S.W, S.H, 4, flat); b = BitmapSource.Create(w, h, 96, 96, PixelFormats.Pbgra32, null, Resample(p, w, h, new Matrix((double)S.W / w, 0, 0, (double)S.H / h, 0, 0)), w * 4); } b.Freeze(); return b; }
         public static readonly string[] SaveTypes = { ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".pdf", ".psd" };
         public string FreeName(string ext) { string dir = System.IO.Path.GetDirectoryName(Path), n = System.IO.Path.GetFileNameWithoutExtension(Path), f = System.IO.Path.Combine(dir, n + " edited" + ext); for (int i = 2; File.Exists(f); i++) f = System.IO.Path.Combine(dir, n + " edited " + i + ext); return f; }
         public void Save(string to, int quality = 92, bool details = true, int longest = 0)
@@ -321,7 +321,7 @@ namespace AioPlayer
                 if (e == ".pdf") { var part = to + ".part"; try { SavePdf(part, b, Math.Max(1, Math.Min(100, quality))); } catch { File.Delete(part); throw; } if (File.Exists(to)) File.Replace(part, to, null); else File.Move(part, to); SavedVersion = Version; return; } if (e == ".gif") enc = new GifBitmapEncoder(); else if (e == ".bmp") enc = new BmpBitmapEncoder(); else if (e == ".jpg" || e == ".jpeg") { enc = new JpegBitmapEncoder { QualityLevel = Math.Max(1, Math.Min(100, quality)) }; kind = "jpg"; } else { enc = new TiffBitmapEncoder(); kind = "tiff"; }
             }
             BitmapMetadata meta = details && kind != null && Path != "" && File.Exists(Path) ? CopyDetails(Path, kind) : null; var tmp = to + ".part"; try { enc.Frames.Add(BitmapFrame.Create(b, null, meta, null)); using (var f = File.Create(tmp)) enc.Save(f); }
-            catch (Exception) { if (meta == null) { File.Delete(tmp); throw; } var again = kind == "jpg" ? new JpegBitmapEncoder { QualityLevel = quality } : (BitmapEncoder)new TiffBitmapEncoder(); again.Frames.Add(BitmapFrame.Create(b)); using (var f = File.Create(tmp)) again.Save(f); }
+            catch (Exception) { if (meta == null) { File.Delete(tmp); throw; } var again = kind == "jpg" ? new JpegBitmapEncoder { QualityLevel = Math.Max(1, Math.Min(100, quality)) } : (BitmapEncoder)new TiffBitmapEncoder(); try { again.Frames.Add(BitmapFrame.Create(b)); using (var f = File.Create(tmp)) again.Save(f); } catch { File.Delete(tmp); throw; } }
             if (File.Exists(to)) File.Replace(tmp, to, null); else File.Move(tmp, to); SavedVersion = Version;
         }
         // Date, camera, lens, exposure and place. The turn mark is left out because the pixels are already upright.
@@ -341,23 +341,31 @@ namespace AioPlayer
 
         // ---------- project files, which keep every layer ----------
         #pragma warning disable 618, 649
-        static byte[] Png(Pix p) { var f = p.Ch == 4 ? PixelFormats.Bgra32 : PixelFormats.Gray8; var data = p.D; BitmapSource b = p.Ch == 4 ? new FormatConvertedBitmap(BitmapSource.Create(p.W, p.H, 96, 96, PixelFormats.Pbgra32, null, data, p.W * 4), f, null, 0) : BitmapSource.Create(p.W, p.H, 96, 96, f, null, data, p.W); var e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(b)); using (var m = new MemoryStream()) { e.Save(m); return m.ToArray(); } }
-        static Pix UnPng(Stream s, int ch) { var m = new MemoryStream(); s.CopyTo(m); m.Position = 0; BitmapSource b = BitmapDecoder.Create(m, BitmapCreateOptions.PreservePixelFormat | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad).Frames[0]; b = new FormatConvertedBitmap(b, ch == 4 ? PixelFormats.Pbgra32 : PixelFormats.Gray8, null, 0); var d = new byte[(long)b.PixelWidth * b.PixelHeight * ch]; b.CopyPixels(d, b.PixelWidth * ch, 0); return new Pix(b.PixelWidth, b.PixelHeight, ch, d); }
+        // The change between the two ways of keeping transparency is rounded here, so that a saved project opens with exactly the same pixels. Windows' own way moves some by one.
+        static byte[] Plain(byte[] d, int w, int h) { var o = new byte[d.Length]; Par.Rows(0, h, (y0, y1) => { for (long i = (long)y0 * w * 4, e = (long)y1 * w * 4; i < e; i += 4) { int a = d[i + 3]; if (a == 0) continue; o[i + 3] = (byte)a; for (int c = 0; c < 3; c++) o[i + c] = (byte)Math.Min(255, (d[i + c] * 255 + a / 2) / a); } }); return o; }
+        static void Multiplied(byte[] d, int w, int h) { Par.Rows(0, h, (y0, y1) => { for (long i = (long)y0 * w * 4, e = (long)y1 * w * 4; i < e; i += 4) { int a = d[i + 3]; if (a < 255) for (int c = 0; c < 3; c++) d[i + c] = (byte)((d[i + c] * a + 127) / 255); } }); }
+        static byte[] Png(Pix p) { var f = p.Ch == 4 ? PixelFormats.Bgra32 : PixelFormats.Gray8; var data = p.D; BitmapSource b = p.Ch == 4 ? BitmapSource.Create(p.W, p.H, 96, 96, f, null, Plain(data, p.W, p.H), p.W * 4) : BitmapSource.Create(p.W, p.H, 96, 96, f, null, data, p.W); var e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(b)); using (var m = new MemoryStream()) { e.Save(m); return m.ToArray(); } }
+        static Pix UnPng(Stream s, int ch) { var m = new MemoryStream(); s.CopyTo(m); m.Position = 0; BitmapSource b = BitmapDecoder.Create(m, BitmapCreateOptions.PreservePixelFormat | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad).Frames[0]; b = new FormatConvertedBitmap(b, ch == 4 ? PixelFormats.Bgra32 : PixelFormats.Gray8, null, 0); var d = new byte[(long)b.PixelWidth * b.PixelHeight * ch]; b.CopyPixels(d, b.PixelWidth * ch, 0); if (ch == 4) Multiplied(d, b.PixelWidth, b.PixelHeight); return new Pix(b.PixelWidth, b.PixelHeight, ch, d); }
         public void SaveProject(string to)
         {
-            var tmp = to + ".part"; var list = new List<object>(); using (var f = File.Create(tmp)) using (var z = new ZipArchive(f, ZipArchiveMode.Create))
+            var tmp = to + ".part"; var list = new List<object>(); try { using (var f = File.Create(tmp)) using (var z = new ZipArchive(f, ZipArchiveMode.Create))
             {
                 int n = 0; Func<Pix, string> put = p => { if (p == null) return null; var name = "p" + n++ + ".png"; var b = Png(p); using (var s = z.CreateEntry(name, CompressionLevel.NoCompression).Open()) s.Write(b, 0, b.Length); return name; };
                 // Imported LUTs go into the project, so it also opens where they are not installed.
                 Func<Adjust, string> lut = a => { if (a == null || a.L == null || a.L.Group != Lut.MineName) return null; int k; var t = a.L.Table(out k); var b = new byte[t.Length * 4]; Buffer.BlockCopy(t, 0, b, 0, b.Length); var name = "lut" + n++ + ".bin"; using (var s = z.CreateEntry(name).Open()) s.Write(b, 0, b.Length); return name; };
                 foreach (var l in S.Layers) list.Add(new Dictionary<string, object> { {"Name", l.Name}, {"Kind", l.Kind}, {"Visible", l.Visible}, {"Locked", l.Locked}, {"MaskOn", l.MaskOn}, {"Opacity", l.Opacity}, {"Blend", l.Blend}, {"X", l.X}, {"Y", l.Y}, {"CX", l.CX}, {"CY", l.CY}, {"SX", l.SX}, {"SY", l.SY}, {"Angle", l.Angle}, {"P", l.Placed ? null : put(l.P)}, {"Mask", put(l.Mask)}, {"Src", put(l.Src)}, {"T", l.T}, {"Sh", l.Sh}, {"FxV", l.Fx == null ? null : l.Fx.V}, {"FxC", l.Fx == null ? null : l.Fx.C}, {"Clip", l.Clip}, {"Group", l.Group}, {"Type", l.A == null ? null : l.A.Type}, {"Lut", l.A == null || l.A.L == null ? null : l.A.L.Name}, {"LutTable", lut(l.A)}, {"V", l.A == null ? null : l.A.V}, {"Curves", l.A == null ? null : l.A.Curves.ToDictionary(c => c.Key, c => c.Value.SelectMany(p => new[] { p.X, p.Y }).ToArray())} });
                 var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new Dictionary<string, object> { {"App", "All-in-One Player"}, {"Version", 1}, {"Original", Path}, {"W", S.W}, {"H", S.H}, {"Active", S.Active}, {"Layers", list}, {"Groups", S.Groups}, {"Sels", S.Sels.ToDictionary(x => x.Key, x => put(x.Value))} }); using (var w = new StreamWriter(z.CreateEntry("project.json").Open())) w.Write(js);
-            }
+            } } catch { try { File.Delete(tmp); } catch { } throw; }
             if (File.Exists(to)) File.Replace(tmp, to, null); else File.Move(tmp, to); SavedVersion = Version;
         }
         class LayerFile { public string Name, Kind, P, Mask, Src, Type, Lut, LutTable; public string Group; public Dictionary<string, double> FxV; public Dictionary<string, string> FxC; public bool Visible, Locked, MaskOn, Clip; public double Opacity, CX, CY, SX, SY, Angle; public int Blend, X, Y; public TextInfo T; public ShapeInfo Sh; public Dictionary<string, double> V; public Dictionary<string, double[]> Curves; }
         class ProjectFile { public string Original; public int W, H, Active; public List<LayerFile> Layers; public Dictionary<string, GroupInfo> Groups; public Dictionary<string, string> Sels; }
         static Doc OpenProject(string path)
+        {
+            try { return ReadProject(path); } catch (IOException) { throw; } catch (InvalidDataException) { throw; } catch (UnauthorizedAccessException) { throw; } catch (OutOfMemoryException) { throw; }
+            catch (Exception ex) { throw new InvalidDataException("This project file is damaged", ex); }
+        }
+        static Doc ReadProject(string path)
         {
             using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) using (var z = new ZipArchive(f, ZipArchiveMode.Read))
             {

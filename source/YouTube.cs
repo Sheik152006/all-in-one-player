@@ -45,8 +45,10 @@ namespace AioPlayer
         public event Action Changed; public string Problem = ""; public bool Loaded; public string LastOutside; public Action<string> Browser = u => Process.Start(new ProcessStartInfo(u) { UseShellExecute = true });
         public readonly Site Site; public Tube(Shell shell, Grid slot, string dir, Site site = null) { Site = site ?? Site.All[0]; this.shell = shell; this.slot = slot; this.dir = dir; rest = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) }; rest.Tick += (s, e) => Away(); }
         public CoreWebView2 Core { get { return core; } } public bool Busy { get { return loading; } }
-        public bool CanBack { get { return core != null && core.CanGoBack; } } public bool CanForward { get { return core != null && core.CanGoForward; } }
-        public string Address { get { return core == null ? wanted : core.Source; } }
+        // After the web engine has stopped, everything it is asked for fails, until the page is opened again.
+        T Ask<T>(Func<CoreWebView2, T> f, T no) { var c = core; if (c == null) return no; try { return f(c); } catch { return no; } }
+        public bool CanBack { get { return Ask(c => c.CanGoBack, false); } } public bool CanForward { get { return Ask(c => c.CanGoForward, false); } }
+        public string Address { get { return Ask(c => c.Source, wanted); } } int fell; DateTime fellAt;
         bool Here { get { return shell.View == "youtube" && (shell.Cur == this || shell.Cur == null); } } public bool Sounding { get { try { return core != null && core.IsDocumentPlayingAudio; } catch { return false; } } }
         public void Show(bool on) { if (web != null) web.Visibility = on && Problem == "" ? Visibility.Visible : Visibility.Collapsed; }
         public async void Hush() { try { if (core != null) await core.ExecuteScriptAsync(Quiet); } catch { } }
@@ -55,7 +57,7 @@ namespace AioPlayer
         void Tell() { var c = Changed; if (c != null) c(); }
         void Trouble(string s) { Problem = s; if (web != null) web.Visibility = s == "" && (shell.Cur == null || shell.Cur == this) ? Visibility.Visible : Visibility.Collapsed; Tell(); }
 
-        public void Go(string address) { wanted = address; Problem = ""; if (core != null) { web.Visibility = Visibility.Visible; core.Navigate(address); Tell(); } else Start(); }
+        public void Go(string address) { wanted = address; Problem = ""; if (core != null) try { web.Visibility = Visibility.Visible; core.Navigate(address); Tell(); return; } catch (Exception ex) { shell.Store.Log("YouTube: " + ex.Message); Drop(); wanted = address; } Start(); }
         async void Start()
         {
             if (loading || gone) return; loading = true; Tell();
@@ -76,8 +78,12 @@ namespace AioPlayer
                     if (e.HttpStatusCode >= 400) { Tell(); return; }   // YouTube shows its own page for these
                     Trouble(x == CoreWebView2WebErrorStatus.HostNameNotResolved || x == CoreWebView2WebErrorStatus.Disconnected || x == CoreWebView2WebErrorStatus.CannotConnect || x == CoreWebView2WebErrorStatus.ConnectionAborted || x == CoreWebView2WebErrorStatus.ConnectionReset || x == CoreWebView2WebErrorStatus.ServerUnreachable || x == CoreWebView2WebErrorStatus.Timeout ? Site.Name + " could not be reached. Check the internet connection, then try again." : Site.Name + " could not be opened (" + x + ").");
                 };
-                core.HistoryChanged += (o, e) => Tell(); core.ContainsFullScreenElementChanged += (o, e) => shell.TubeFullScreen(core.ContainsFullScreenElement);
-                core.ProcessFailed += (o, e) => { if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) { shell.Store.Log("YouTube: the web engine stopped"); shell.Ui(() => { Drop(); Trouble("The web engine stopped."); }); } else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) shell.Ui(() => { if (core != null) core.Reload(); }); };
+                core.HistoryChanged += (o, e) => Tell(); core.ContainsFullScreenElementChanged += (o, e) => shell.TubeFullScreen(Ask(c => c.ContainsFullScreenElement, false));
+                core.ProcessFailed += (o, e) => { if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) { shell.Store.Log("YouTube: the web engine stopped"); shell.Ui(() => { Drop(); Trouble("The web engine stopped."); }); } else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) shell.Ui(() =>
+                {
+                    // A page that falls over again and again is not opened for ever.
+                    if (core == null) return; if ((DateTime.UtcNow - fellAt).TotalMinutes > 2) fell = 0; fellAt = DateTime.UtcNow; if (++fell > 3) { shell.Store.Log("YouTube: the page stopped several times"); Drop(); Trouble("The page stopped several times. Try again in a moment."); return; } try { core.Reload(); } catch { Drop(); Trouble("The web engine stopped."); }
+                }); };
                 if (Site.Music) { await core.AddScriptToExecuteOnDocumentCreatedAsync(Watch); if (gone || core == null) return; core.IsDocumentPlayingAudioChanged += (o, e) => { if (Sounding) shell.Ui(shell.SiteSounds); }; }
                 core.Navigate(wanted); Show(shell.Cur == null || shell.Cur == this); if (Here) web.Focus();
             }
@@ -89,9 +95,9 @@ namespace AioPlayer
         }
         void Drop() { shell.TubeFullScreen(false); core = null; if (web != null) { slot.Children.Remove(web); try { web.Dispose(); } catch { } web = null; } loading = false; Loaded = false; }
         void Out(string u) { LastOutside = u; if (!TubeLink.Outside(u)) return; try { Browser(u); } catch (Exception ex) { shell.Store.Log("YouTube link: " + ex.Message); } }
-        public void Theme() { if (core != null) core.Profile.PreferredColorScheme = shell.Dark ? CoreWebView2PreferredColorScheme.Dark : CoreWebView2PreferredColorScheme.Light; }
+        public void Theme() { Ask(c => { c.Profile.PreferredColorScheme = shell.Dark ? CoreWebView2PreferredColorScheme.Dark : CoreWebView2PreferredColorScheme.Light; return true; }, false); }
         public void Back() { if (CanBack) core.GoBack(); } public void Forward() { if (CanForward) core.GoForward(); }
-        public void Reload() { if (core == null || Problem != "") Go(Address ?? Site.Home); else core.Reload(); }
+        public void Reload() { fell = 0; if (core == null || Problem != "") Go(Address ?? Site.Home); else try { core.Reload(); } catch { var a = Address; Drop(); Go(a ?? Site.Home); } }
         public void Focus() { if (web != null && web.IsVisible) web.Focus(); }
 
         // Leaving the page pauses its video; a little later the page sleeps and gives its memory back.

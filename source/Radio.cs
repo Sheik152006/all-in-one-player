@@ -27,7 +27,14 @@ namespace AioPlayer
         public event PropertyChangedEventHandler PropertyChanged; public void Raise(string n) { var h = PropertyChanged; if (h != null) h(this, new PropertyChangedEventArgs(n)); }
     }
     public class TvList { public string Name, Source, Guide, Sort; public double Shift; }
-    public class RadioData { public List<Station> Loved = new List<Station>(), Recent = new List<Station>(); public List<TvList> Lists = new List<TvList>(); public List<Plan> Plans = new List<Plan>(); public List<string> Hidden = new List<string>(); }
+    public class RadioData { public List<Station> Loved = new List<Station>(), Recent = new List<Station>(); public List<TvList> Lists = new List<TvList>(); public List<Plan> Plans = new List<Plan>(); public List<string> Hidden = new List<string>();
+        // A damaged file may lack parts.
+        public RadioData Repair()
+        {
+            Func<List<Station>, List<Station>> st = l => (l ?? new List<Station>()).Where(x => x != null && !string.IsNullOrEmpty(x.Url)).ToList(); Loved = st(Loved); Recent = st(Recent); Lists = (Lists ?? new List<TvList>()).Where(x => x != null && !string.IsNullOrEmpty(x.Name) && x.Source != null).ToList();
+            foreach (var x in Loved.Concat(Recent)) if (x.Name == null) x.Name = x.Url; foreach (var x in Lists) if (double.IsNaN(x.Shift) || Math.Abs(x.Shift) > 48) x.Shift = 0; Plans = (Plans ?? new List<Plan>()).Where(x => x != null && !string.IsNullOrEmpty(x.Url)).ToList(); foreach (var x in Plans) { if (x.Name == null) x.Name = x.Url; if (x.Title == null) x.Title = x.Name; } Hidden = (Hidden ?? new List<string>()).Where(x => x != null).ToList(); return this;
+        }
+    }
 
     public static class Web
     {
@@ -82,8 +89,11 @@ namespace AioPlayer
         RadioData radio; string station = "top"; int radioAsk, radioShown; bool radioReady; System.Windows.Threading.DispatcherTimer radioWait; List<Station> stations = new List<Station>(), tvAll = new List<Station>(); public string RadioPlace { get { return station; } } public List<Station> StationsShown { get { return stations; } }
         const int StationPage = 150; public RadioData Radio { get { return radio; } }
         string RadioFile { get { return Path.Combine(Store.Dir, "radio.json"); } }
-        void LoadRadio() { if (radio != null) return; radio = new RadioData(); try { if (File.Exists(RadioFile)) radio = Web.Js.Deserialize<RadioData>(File.ReadAllText(RadioFile)) ?? radio; } catch (Exception ex) { Store.Log("radio.json: " + ex.Message); try { File.Copy(RadioFile, RadioFile + ".bad", true); } catch { } } }
-        void SaveRadio() { var t = Web.Js.Serialize(radio); Task.Run(() => { lock (Web.Js) try { File.WriteAllText(RadioFile + ".tmp", t); if (File.Exists(RadioFile)) File.Replace(RadioFile + ".tmp", RadioFile, null); else File.Move(RadioFile + ".tmp", RadioFile); } catch (Exception ex) { Store.Log("radio.json: " + ex.Message); } }); }
+        void LoadRadio() { if (radio != null) return; radio = new RadioData(); try { if (File.Exists(RadioFile)) radio = (Web.Js.Deserialize<RadioData>(File.ReadAllText(RadioFile)) ?? radio).Repair(); } catch (Exception ex) { Store.Log("radio.json: " + ex.Message); try { File.Copy(RadioFile, RadioFile + ".bad", true); } catch { } } }
+        // Always the newest state is written, never an older one after it, and nothing waits when the player closes.
+        string radioText; readonly object radioDisk = new object();
+        void SaveRadio() { var t = Web.Js.Serialize(radio); System.Threading.Interlocked.Exchange(ref radioText, t); Task.Run(() => WriteRadio()); }
+        void WriteRadio() { lock (radioDisk) { var t = System.Threading.Interlocked.Exchange(ref radioText, null); if (t == null) return; try { File.WriteAllText(RadioFile + ".tmp", t); if (File.Exists(RadioFile)) File.Replace(RadioFile + ".tmp", RadioFile, null); else File.Move(RadioFile + ".tmp", RadioFile); } catch (Exception ex) { Store.Log("radio.json: " + ex.Message); } } }
 
         void EnterRadio() { if (radioReady) return; radioReady = true; Page("Radio.xaml", "RadioView"); LoadRadio(); WireRadio(); WireDial(); WireTv(); GoRadio("top"); }
         void WireRadio()
@@ -97,8 +107,9 @@ namespace AioPlayer
         bool settingGroup;
         void RadioNavFill()
         {
-            var n = F<StackPanel>("RadioNav"); n.Children.Clear(); Action<string, string, string> add = (id, g, t) => { var b = NavButton(g, t, () => GoRadio(id)); if (station == id || station.StartsWith(id + "|") && !(id == "city" && station == "city|" + S.RadioCity)) b.SetResourceReference(Control.BackgroundProperty, "Soft"); n.Children.Add(b); }; Action<string> head = s => { var t = Words(s, "Muted", 12); t.Margin = new Thickness(10, n.Children.Count == 0 ? 6 : 16, 0, 6); n.Children.Add(t); };
-            head("World radio"); add("top", "\uE774", "Popular"); add("city", "\uE707", "Cities"); if (S.RadioCity != "") add("city|" + S.RadioCity, "\uE819", S.RadioCity.Split('|')[0].Split(',')[0]); add("country", "\uE909", "Countries"); add("language", "\uE8C1", "Languages"); add("tag", "\uE8EC", "Styles"); head("Yours"); add("loved", "\uEB51", "Favourites"); add("recent", "\uE81C", "Recently played"); if (radio.Plans.Count > 0 || station == "plans") add("plans", "\uE823", "Reminders");
+            var n = F<StackPanel>("RadioNav"); n.Children.Clear(); Action<string, string, string> add = (id, g, t) => { var b = NavButton(g, t, () => GoRadio(id)); if (station == id || station.StartsWith(id + "|") && !(id == "city" && station == "city|" + S.RadioCity) && !(id == "in" && Nets.Beside.Contains(station.Substring(3)))) b.SetResourceReference(Control.BackgroundProperty, "Soft"); n.Children.Add(b); }; Action<string> head = s => { var t = Words(s, "Muted", 12); t.Margin = new Thickness(10, n.Children.Count == 0 ? 6 : 16, 0, 6); n.Children.Add(t); };
+            head("World radio"); add("top", "\uE774", "Popular"); add("city", "\uE707", "Cities"); if (S.RadioCity != "") add("city|" + S.RadioCity, "\uE819", S.RadioCity.Split('|')[0].Split(',')[0]); add("country", "\uE909", "Countries"); add("language", "\uE8C1", "Languages"); add("tag", "\uE8EC", "Styles"); add("net", "\uE909", "Networks"); head("Yours"); add("loved", "\uEB51", "Favourites"); add("recent", "\uE81C", "Recently played"); if (radio.Plans.Count > 0 || station == "plans") add("plans", "\uE823", "Reminders");
+            head("Indian radio"); foreach (var k in Nets.Beside) add("in|" + k, k == "Akashvani" ? "\uE774" : "\uE8D6", k); add("in", "\uE712", "More from India");
             head("TV playlists"); foreach (var x in radio.Lists) { var t = x; var b = NavButton("\uE7F4", t.Name, () => GoRadio("tv|" + t.Name)); if (station == "tv|" + t.Name) b.SetResourceReference(Control.BackgroundProperty, "Soft"); b.PreviewMouseRightButtonUp += (s, e) => { e.Handled = true; Pop(TvMenu(t), null); }; n.Children.Add(b); }
             n.Children.Add(NavButton("\uE71B", "Add playlist link", () => { var u = AskText("IPTV playlist link (M3U)", ""); if (u != null) AddTv(u); })); n.Children.Add(NavButton("\uE8E5", "Add playlist file", () => { var d = new Microsoft.Win32.OpenFileDialog { Filter = "IPTV playlists|*.m3u;*.m3u8|All files|*.*" }; if (d.ShowDialog(Win) == true) AddTv(d.FileName); })); n.Children.Add(NavButton("\uE77B", "Add TV account", AddAccount)); n.Children.Add(NavButton("\uE768", "Open a stream link", OpenLink)); n.Children.Add(NavButton("\uE7C8", "Recordings", OpenRecordings));
         }
@@ -114,10 +125,10 @@ namespace AioPlayer
 
         void FillRadio(bool more = false)
         {
-            int id = ++radioAsk; var text = F<TextBox>("RadioSearch").Text.Trim(); var p = station.Split(new[] { '|' }, 2); string kind = p[0], key = p.Length > 1 ? p[1] : null; bool tv = kind == "tv"; F<Button>("BtnRadioBack").Visibility = Vis(key != null && !tv); F<ComboBox>("TvGroup").Visibility = Vis(tv); F<TextBlock>("RadioHint").Text = tv ? "Search channels" : kind == "loved" || kind == "recent" ? "Search this list" : key == null && kind != "top" ? "Search " + (kind == "tag" ? "styles" : kind == "country" ? "countries" : kind == "city" ? "towns" : "languages") : "Search all stations"; if (key != null && !tv) F<TextBlock>("RadioHint").Text = "Search in " + key.Split('|')[0].Split(',')[0]; if (!more) radioShown = 0;
+            int id = ++radioAsk; var text = F<TextBox>("RadioSearch").Text.Trim(); var p = station.Split(new[] { '|' }, 2); string kind = p[0], key = p.Length > 1 ? p[1] : null; bool tv = kind == "tv"; F<Button>("BtnRadioBack").Visibility = Vis(key != null && !tv); F<ComboBox>("TvGroup").Visibility = Vis(tv); F<TextBlock>("RadioHint").Text = tv ? "Search channels" : kind == "loved" || kind == "recent" ? "Search this list" : key == null && kind != "top" ? "Search " + (kind == "tag" ? "styles" : kind == "country" ? "countries" : kind == "city" ? "towns" : kind == "in" || kind == "net" ? "this list" : "languages") : "Search all stations"; if (key != null && !tv) F<TextBlock>("RadioHint").Text = "Search in " + key.Split('|')[0].Split(',')[0]; if (!more) radioShown = 0;
             Func<string, bool> hit = s => text == "" || (s ?? "").IndexOf(text, StringComparison.CurrentCultureIgnoreCase) >= 0;
             if (tv) { FillTv(id, key, text); return; } if (kind == "plans") { PlansPage(); return; } if (kind == "loved" || kind == "recent") { var l = (kind == "loved" ? radio.Loved : radio.Recent).Where(s => hit(s.Name) || hit(s.Note)).ToList(); ShowStations(l, kind == "loved" ? "Favourites" : "Recently played", l.Count + (l.Count == 1 ? " station" : " stations"), false, false); return; }
-            if (kind == "city") { FillCities(id, key, text); return; }
+            if (kind == "city") { FillCities(id, key, text); return; } if (kind == "in" || kind == "net") { FillNet(id, kind == "in", key, text); return; }
             if (key == null && kind != "top")
             {
                 string title = kind == "country" ? "Countries" : kind == "language" ? "Languages" : "Styles"; RadioBusy(title); string ask = (kind == "country" ? "countries" : kind == "language" ? "languages" : "tags") + "?order=stationcount&reverse=true&hidebroken=true&limit=" + (kind == "country" ? 300 : 400);

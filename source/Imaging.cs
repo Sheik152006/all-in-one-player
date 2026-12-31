@@ -14,7 +14,7 @@ namespace AioPlayer
 {
     public class PhotoData
     {
-        public BitmapSource Image; public int Frames = 1, Orientation = 1; public string Decoder = "";
+        public BitmapSource Image; public int Frames = 1, Orientation = 1; public string Decoder = ""; public bool Reduced;   // Reduced: read at a smaller size, to stay within the free memory
         public List<KeyValuePair<string, string>> Info = new List<KeyValuePair<string, string>>();
     }
 
@@ -31,7 +31,18 @@ namespace AioPlayer
             catch { return 1; }
         }
 
-        public static PhotoData Load(string path)
+        // For looking at, a picture may be read smaller when this PC has too little free memory for all of it. The editor always asks for the whole one.
+        static bool TooBig(int w, int h) { double need = (double)w * h * 4 * 2.2, free = FreeMemory(); return (double)w * h > 220e6 || need > 200e6 && need > free * 0.7; }
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] struct MemState { public int Size, Load; public ulong Total, Avail, PageTotal, PageAvail, VirtTotal, VirtAvail, Ext; }
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MemState m);
+        public static double FreeMemory() { var m = new MemState { Size = 64 }; try { return GlobalMemoryStatusEx(ref m) ? Math.Min(m.Avail, m.PageAvail) : 2e9; } catch { return 2e9; } }
+        static BitmapSource Smaller(string path, BitmapFrame f)
+        {
+            double most = Math.Max(4e6, Math.Min(60e6, FreeMemory() * 0.5 / 9)), k = Math.Min(1, Math.Sqrt(most / ((double)f.PixelWidth * f.PixelHeight))); var b = new BitmapImage();
+            using (var s = Open(path)) { b.BeginInit(); b.CacheOption = BitmapCacheOption.OnLoad; b.CreateOptions = BitmapCreateOptions.IgnoreColorProfile; b.DecodePixelWidth = Math.Max(1, (int)(f.PixelWidth * k)); b.StreamSource = s; b.EndInit(); } b.Freeze(); return b;
+        }
+
+        public static PhotoData Load(string path, bool whole = true)
         {
             var d = new PhotoData(); Exception first = null;
             try
@@ -41,14 +52,15 @@ namespace AioPlayer
                     var dec = BitmapDecoder.Create(s, BitmapCreateOptions.PreservePixelFormat | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.None);
                     var f = dec.Frames[0]; d.Frames = dec.Frames.Count;
                     if (dec.CodecInfo != null) d.Decoder = "Windows (" + dec.CodecInfo.FriendlyName + ")";
-                    d.Orientation = Orientation(f); BitmapSource b = ToSrgb(f);
-                    b = Turn(b, d.Orientation); b = new CachedBitmap(b, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad); b.Freeze();
+                    d.Orientation = Orientation(f); BitmapSource b; if (!whole && TooBig(f.PixelWidth, f.PixelHeight)) { b = Smaller(path, f); d.Reduced = true; d.Info.Add(new KeyValuePair<string, string>("Shown at", b.PixelWidth + " x " + b.PixelHeight + ", because the free memory is too small for " + f.PixelWidth + " x " + f.PixelHeight)); } else b = ToSrgb(f);
+                    b = Turn(b, d.Orientation); if (!(b is CachedBitmap)) b = new CachedBitmap(b, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad); b.Freeze();
                     d.Image = b; Details(f, d.Info);
                 }
             }
-            catch (Exception ex) { first = ex; d.Image = null; }
+            catch (Exception ex) { first = ex; d.Image = null; d.Reduced = false; }
             if (d.Image == null)
             {
+                if (first is OutOfMemoryException) { GC.Collect(); throw new Exception("There is not enough free memory for this picture. Close other programs and try again."); }
                 d.Image = grab.Grab(path, "none"); d.Decoder = "mpv / FFmpeg"; d.Frames = 1;
                 if (d.Image == null) throw new Exception(first != null ? first.Message : "The picture could not be decoded.");
             }
@@ -195,7 +207,7 @@ namespace AioPlayer
             if (t.Kind == Kind.Video && !store.S.VideoThumbs) return;
             lock (stack)
             {
-                if (failed.Contains(t.Path)) return;
+                if (closed || t.Queued || failed.Contains(t.Path)) return;
                 t.Queued = true; saved.Add(t); if (readers < 3) { readers++; new Thread(ReadSaved) { IsBackground = true, Priority = ThreadPriority.BelowNormal, Name = "saved thumbnails" }.Start(); }
             }
         }
@@ -206,7 +218,7 @@ namespace AioPlayer
             while (true)
             {
                 Tile t; lock (stack) { if (saved.Count == 0) { readers--; return; } t = saved[saved.Count - 1]; saved.RemoveAt(saved.Count - 1); if (!t.Wanted) { t.Queued = false; continue; } reading++; }
-                BitmapSource b = null; try { b = FromFile(FileFor(t)); } catch { } if (b != null) { t.Queued = false; ui(() => { if (t.Wanted) t.Thumb = b; }); } else Make(t); lock (stack) reading--;
+                try { BitmapSource b = null; try { b = FromFile(FileFor(t)); } catch { } if (b != null) { t.Queued = false; ui(() => { if (t.Wanted) t.Thumb = b; }); } else Make(t); } catch (Exception ex) { store.Log("Thumbnails: " + ex.Message); } finally { lock (stack) reading--; }
             }
         }
         void Make(Tile t)
@@ -217,7 +229,7 @@ namespace AioPlayer
                 if (running < Math.Max(1, (int)store.S.ThumbWorkers)) { running++; new Thread(Work) { IsBackground = true, Priority = ThreadPriority.BelowNormal, Name = "thumbnails" }.Start(); }
             }
         }
-        public void Drop(Tile t) { t.Wanted = false; if (t.Thumb != null) t.Thumb = null; }
+        bool closed; public void Drop(Tile t) { t.Wanted = false; if (t.Thumb != null) t.Thumb = null; }
         public int Waiting { get { lock (stack) return saved.Count + reading + stack.Count + busy; } }
 
         void Work()
@@ -267,16 +279,16 @@ namespace AioPlayer
         }
 
         public long CacheSize() { try { return new DirectoryInfo(dir).GetFiles().Sum(f => f.Length); } catch { return 0; } }
-        public void Clear() { foreach (var f in Directory.GetFiles(dir)) try { File.Delete(f); } catch { } lock (stack) failed.Clear(); }
+        public void Clear() { try { foreach (var f in Directory.GetFiles(dir)) try { File.Delete(f); } catch { } } catch { } lock (stack) failed.Clear(); }
         public void Trim()
         {
             try
             {
                 var fs = new DirectoryInfo(dir).GetFiles().OrderBy(f => f.LastWriteTimeUtc).ToList(); long total = fs.Sum(f => f.Length), max = (long)(store.S.CacheMb * 1048576);
-                foreach (var f in fs) { if (total <= max) break; total -= f.Length; f.Delete(); }
+                foreach (var f in fs) { if (total <= max) break; long n = f.Length; try { f.Delete(); total -= n; } catch { } }   // one that is in use does not stop the others
             }
             catch { }
         }
-        public void Close() { lock (stack) { stack.Clear(); saved.Clear(); } grab.Dispose(); }
+        public void Close() { lock (stack) { closed = true; stack.Clear(); saved.Clear(); } grab.Dispose(); }
     }
 }

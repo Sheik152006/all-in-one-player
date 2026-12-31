@@ -50,7 +50,7 @@ namespace AioPlayer
         static string data; public static string Data { get { return data ?? (data = Environment.GetEnvironmentVariable("AIOPLAYER_DATA") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "All-in-One Player")); } set { data = value; mine = null; } }
         static string Folder { get { return Path.Combine(Data, "luts"); } }
         public const string MineName = "My LUTs";
-        public static List<Lut> Mine { get { if (mine == null) { mine = new List<Lut>(); if (Directory.Exists(Folder)) foreach (var f in Directory.GetFiles(Folder, "*.cube").OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase)) mine.Add(new Lut { Name = Path.GetFileNameWithoutExtension(f), Group = MineName, File = f }); } return mine; } }
+        public static List<Lut> Mine { get { var l = mine; if (l == null) { l = new List<Lut>(); try { if (Directory.Exists(Folder)) foreach (var f in Directory.GetFiles(Folder, "*.cube").OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase)) l.Add(new Lut { Name = Path.GetFileNameWithoutExtension(f), Group = MineName, File = f }); } catch (IOException) { } catch (UnauthorizedAccessException) { } mine = l; } return l; } }
         public static IEnumerable<Lut> All { get { return Built.Concat(Mine); } }
         // Checks the file first, then keeps a copy, so the LUT stays available when the original is moved.
         public static Lut Import(string file)
@@ -95,7 +95,7 @@ namespace AioPlayer
         static float Line(float[] t, int n, int c, float x) { x = Clamp(x) * (n - 1); int i = Math.Min(n - 2, (int)x); x -= i; return t[i * 3 + c] + (t[i * 3 + 3 + c] - t[i * 3 + c]) * x; }
         public void Write(string file, double strength = 1)
         {
-            Load(); float s = (float)strength; var b = new StringBuilder(n * n * n * 27); b.Append("TITLE \"" + Name.Replace("\"", "") + "\"\nLUT_3D_SIZE " + n + "\n"); int k = 0;
+            int n; var table = Table(out n); float s = (float)strength; var b = new StringBuilder(n * n * n * 27); b.Append("TITLE \"" + Name.Replace("\"", "") + "\"\nLUT_3D_SIZE " + n + "\n"); int k = 0;
             for (int z = 0; z < n; z++) for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) for (int c = 0; c < 3; c++, k++) { float p = (c == 0 ? x : c == 1 ? y : z) / (n - 1f), v = p + (table[k] - p) * s; b.Append(v.ToString("0.#####", CultureInfo.InvariantCulture)).Append(c == 2 ? '\n' : ' '); }
             var tmp = file + ".part"; System.IO.File.WriteAllText(tmp, b.ToString(), new UTF8Encoding(false)); if (System.IO.File.Exists(file)) System.IO.File.Delete(file); System.IO.File.Move(tmp, file);
         }
@@ -108,7 +108,7 @@ namespace AioPlayer
                 Directory.CreateDirectory(dir); var f = Path.Combine(dir, string.Join("_", l.Name.Split(Path.GetInvalidFileNameChars())) + (l.File == null ? "" : " " + new FileInfo(l.File).Length + "-" + System.IO.File.GetLastWriteTimeUtc(l.File).Ticks % 1000000007) + " " + strength.ToString("0") + ".cube");
                 if (!System.IO.File.Exists(f)) { foreach (var o in new DirectoryInfo(dir).GetFiles().OrderByDescending(x => x.LastWriteTimeUtc).Skip(12)) try { o.Delete(); } catch { } l.Write(f, strength / 100); } return f;
             }
-            catch (IOException) { return ""; } catch (UnauthorizedAccessException) { return ""; } catch (ArgumentException) { return ""; }
+            catch (Exception) { return ""; }   // a colour table that cannot be used leaves the video as it is
         }
 
         // ---------- making a table ----------
@@ -117,7 +117,7 @@ namespace AioPlayer
         {
             lock (gate) if (table == null) { if (File != null) { var x = Read(File); n = x.n; table = x.table; } else { var r = new Recipe(recipe); var t = new float[Size * Size * Size * 3]; Parallel.For(0, Size, b => { int k = b * Size * Size * 3; for (int g = 0; g < Size; g++) for (int a = 0; a < Size; a++, k += 3) r.Run(a / (Size - 1f), g / (Size - 1f), b / (Size - 1f), out t[k], out t[k + 1], out t[k + 2]); }); n = Size; table = t; } }
             // Only a few tables stay in memory.
-            if (File != null || recipe != null) lock (used) { used.Remove(this); used.Add(this); if (used.Count > 5) used.RemoveAt(0); foreach (var o in Built) if (o.table != null && !used.Contains(o) && o != this) o.table = null; if (mine != null) foreach (var o in mine) if (o.table != null && !used.Contains(o) && o != this) o.table = null; }
+            if (File != null || recipe != null) lock (used) { used.Remove(this); used.Add(this); if (used.Count > 5) used.RemoveAt(0); foreach (var o in Built) if (o.table != null && !used.Contains(o) && o != this) o.table = null; var own = mine; if (own != null) foreach (var o in own) if (o.table != null && !used.Contains(o) && o != this) o.table = null; }
         }
         public float[] Table(out int size) { float[] t; do { Load(); t = table; } while (t == null); size = n; return t; }
         public static Lut Of(string name, int size, float[] t) { return new Lut { Name = name, Group = MineName, n = size, table = t }; }
