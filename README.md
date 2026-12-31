@@ -4,7 +4,7 @@ One Windows app for videos, music, photos, radio, TV, DJ mixing and photo editin
 
 ![The TV guide, shown with test channels](docs/tv-guide.png)
 
-**[Download the latest release](https://github.com/Sheik152006/all-in-one-player/releases/latest)** · [Install](#install) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [PowerShell](#edit-photos-from-powershell) · [Build](#build-it-yourself) · [Limits](#limits)
+**[Download the latest release](https://github.com/Sheik152006/all-in-one-player/releases/latest)** · [Install](#install) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [PowerShell](#edit-photos-from-powershell) · [Build](#build-it-yourself) · [Limits](#limits) · [Licence](#licence)
 
 ## Install
 
@@ -158,6 +158,12 @@ You need Windows with .NET Framework 4.8. The compiler is already part of Window
 - A TV account's password is saved on the PC as part of the playlist link.
 - PSD files open with their layers, but text and adjustment layers in them cannot be edited.
 - The PowerShell module is for Windows PowerShell 5.1.
+
+## Licence
+
+Copyright (C) 2026 Sheik152006
+
+All-in-One Player is free software under the [GNU General Public License, version 3](LICENSE). You may use, study, change and share it. If you share it or a changed version, you must do so under the same licence and make the source code available. It comes with no warranty.
 
 ## Other people's work
 
